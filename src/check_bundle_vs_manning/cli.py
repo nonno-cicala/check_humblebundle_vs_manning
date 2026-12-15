@@ -23,8 +23,9 @@ Flow:
        (first run only -- the session is saved in ./browser-profile).
     3. It scrapes your Manning library. If scraping fails, you can paste your
        library titles into my_library.txt (one per line) and re-run.
-    4. It prints: OWNED / WOULD ADD, tagging titles that only match the
-       fuzzy threshold as [POSSIBLE].
+    4. It prints: OWNED / WOULD ADD. Unowned titles show the bundle tier
+       and price that includes them (when the bundle has tiers), and are
+       tagged [POSSIBLE] when they only match the fuzzy threshold.
 
 browser-profile/ and my_library.txt are created in the current working
 directory. Config: edit the constants below if URLs change.
@@ -53,6 +54,9 @@ FALLBACK_FILE = Path.cwd() / "my_library.txt"
 # [POSSIBLE] in the output (likely false negatives).
 MATCH_THRESHOLD = 0.82
 STRICT_THRESHOLD = 1.0
+
+# Tier buttons on Humble bundle pages are labelled like "13 items for 18,60 €"
+TIER_LABEL_RE = re.compile(r"^(\d+)\s*items?\s+for\s+(.+)$", re.IGNORECASE)
 
 # ------------------------- helpers ----------------------------------------
 
@@ -95,8 +99,14 @@ def diff_bundle(humble_titles: list[str], manning_titles: list[str],
     return owned, added
 
 
-def scrape_humble_titles(page, bundle_url: str) -> list[str]:
-    """Pull bundle title list from the Humble bundle page."""
+def scrape_humble_bundle(page, bundle_url: str):
+    """Pull the bundle's titles, its price tiers, and map each title to the
+    cheapest tier that includes it.
+
+    Returns (titles, tiers, tier_map); tiers is a list of
+    (item count, label, price) and tier_map maps title -> (label, price).
+    Bundles without tiers yield empty tiers/tier_map.
+    """
     print(f"[1/3] Loading Humble bundle page: {bundle_url}")
     page.goto(bundle_url, wait_until="domcontentloaded")
     page.wait_for_timeout(5000)  # let JS-rendered bundle widgets appear
@@ -141,7 +151,65 @@ def scrape_humble_titles(page, bundle_url: str) -> list[str]:
         if key not in seen:
             seen.add(key)
             unique.append(t)
-    return unique
+
+    return scrape_tiers(page, unique)
+
+
+def scrape_tiers(page, base_titles: list[str]):
+    """Detect the bundle's price tiers, click through them, and map each
+    title to the cheapest tier that includes it.
+
+    Tier buttons are labelled like "13 items for 18,60 €"; selecting one
+    filters the item list to that tier's contents. Clicking through all
+    tiers (cheapest first) lets each title be assigned to the smallest
+    tier containing it. Bundles without such buttons have no tiers, and
+    are returned as-is. The largest tier's view is adopted as the
+    authoritative full title list (it includes everything in the smaller
+    tiers). Returns (titles, tiers, tier_map).
+    """
+    candidates = []
+    for btn in page.query_selector_all("button[aria-label]"):
+        label = (btn.get_attribute("aria-label") or "").replace("\xa0", " ").strip()
+        m = TIER_LABEL_RE.match(label)
+        if m:
+            candidates.append((int(m.group(1)), label, m.group(2).strip(), btn))
+
+    seen_counts: set[int] = set()
+    tiers = []
+    for count, label, price, btn in sorted(candidates, key=lambda c: c[0]):
+        if count not in seen_counts:
+            seen_counts.add(count)
+            tiers.append((count, label, price, btn))
+
+    if not tiers:
+        return base_titles, [], {}
+
+    print("    tiers: " + " | ".join(label for _, label, _, _ in tiers))
+
+    titles = base_titles
+    tier_map: dict[str, tuple[str, str]] = {}
+    max_count = tiers[-1][0]
+    for count, label, price, btn in tiers:
+        try:
+            btn.click(timeout=5000)
+        except Exception:
+            try:
+                btn.evaluate("el => el.click()")
+            except Exception:
+                print(f"    (tier '{label}' not clickable -- skipped)")
+                continue
+        page.wait_for_timeout(1500)
+        shown = page.eval_on_selector_all(
+            "[data-testid='bundle-item-card'] img[alt]",
+            "els => els.map(el => (el.getAttribute('alt') || '').trim())"
+            ".filter(Boolean)",
+        )
+        if count == max_count and len(shown) >= len(titles):
+            titles = shown
+        for t in shown:
+            tier_map.setdefault(t, (label, price))
+
+    return titles, [(c, l, p) for c, l, p, _ in tiers], tier_map
 
 
 def scrape_manning_library(page) -> list[str]:
@@ -208,7 +276,7 @@ def main() -> None:
         )
         page = ctx.new_page()
 
-        humble_titles = scrape_humble_titles(page, bundle_url)
+        humble_titles, tiers, tier_map = scrape_humble_bundle(page, bundle_url)
         manning_titles = scrape_manning_library(page)
         ctx.close()
 
@@ -231,7 +299,7 @@ def main() -> None:
     if not humble_titles:
         print("Could not scrape Humble titles -- the page layout may have "
               "changed. Inspect the page and update the selectors in "
-              "scrape_humble_titles().")
+              "scrape_humble_bundle().")
         sys.exit(1)
 
     # ------------------------- diff ----------------------------------------
@@ -257,7 +325,9 @@ def main() -> None:
     print(f"\nWOULD ADD ({len(added_strict)}):")
     for t in added_strict:
         tag = " [POSSIBLE]" if t in possible_titles else ""
-        print(f"  [ ] {t}{tag}")
+        tier = tier_map.get(t)
+        suffix = f" -- {tier[0]}" if tier else ""
+        print(f"  [ ] {t}{tag}{suffix}")
 
     print()
     if possible_titles:

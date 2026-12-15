@@ -1,7 +1,8 @@
 [project]
 name = "check-bundle-vs-manning"
 version = "0.1.0"
-description = "Add your description here"
+description = "Compare a Humble Bundle book bundle against your Manning library and list the titles the bundle would add."
+keywords = ["humble-bundle", "manning", "books", "playwright"]
 readme = "README.md"
 authors = [
     { name = "Simone Scanzoni", email = "nonnocicala+github@gmail.com" }

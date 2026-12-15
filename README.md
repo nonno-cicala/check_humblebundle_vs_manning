@@ -1,0 +1,60 @@
+# check-bundle-vs-manning
+
+Compares the title list of a Humble Bundle book bundle against the books in
+your Manning account, and prints which ones you already own and which new
+titles the bundle would add -- including the bundle tier and price that
+includes each unowned title.
+
+## Setup
+
+```sh
+uv sync
+uv run playwright install chromium
+```
+
+Or without uv: `pip install playwright` then `playwright install chromium`.
+
+## Usage
+
+```sh
+uv run check-bundle-vs-manning <bundle-url>
+```
+
+Or, from the repo root without installing:
+
+```sh
+python check_bundle_vs_manning.py <bundle-url>
+```
+
+Example:
+
+```sh
+uv run check-bundle-vs-manning https://www.humblebundle.com/books/ultimate-ai-agents-and-applications-manning-books-bookbundle
+```
+
+A Chromium window opens: the script scrapes the bundle, then your Manning
+account. On the first run, log in manually in that window -- the session is
+saved in `browser-profile/` so later runs need no login. Run from the
+directory that holds `browser-profile/` to reuse it.
+
+## Output
+
+- `ALREADY OWNED` -- bundle titles already in your Manning library.
+- `WOULD ADD` -- bundle titles you don't own, each annotated with the tier
+  and price that includes it (e.g. `-- 35 items for 55,79 €`). Bundles
+  without tiers show no annotation.
+- `[POSSIBLE]` -- the title matched the fuzzy threshold but not the strict
+  one; you may already own it. Check manually.
+
+The comparison runs twice: fuzzy (`MATCH_THRESHOLD = 0.82`) and strict
+(`STRICT_THRESHOLD = 1.0`).
+
+## Fallback
+
+If Manning scraping fails, put your library titles (one per line) into
+`my_library.txt` and re-run.
+
+## Configuration
+
+Edit the constants at the top of `src/check_bundle_vs_manning/cli.py`:
+`MANNING_LOGIN_URL`, `MATCH_THRESHOLD`, `STRICT_THRESHOLD`.
