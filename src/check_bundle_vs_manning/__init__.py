@@ -1,0 +1,1 @@
+"""Compare a Humble Bundle's titles against your Manning library."""
