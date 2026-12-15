@@ -1,10 +1,18 @@
 [project]
 name = "check-humblebundle-vs-manning"
-version = "0.1.0"
-description = "Compare a Humble Bundle book bundle against your Manning library and list the titles the bundle would add."
-keywords = ["humble-bundle", "manning", "books", "playwright"]
+version = "0.2.0"
+description = "Compare a Humble Bundle book bundle against your Manning and Packt libraries and list the titles the bundle would add."
+keywords = ["humble-bundle", "manning", "packt", "books", "playwright"]
 readme = "README.md"
 license = "MIT"
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Utilities",
+]
 authors = [
     { name = "Simone Scanzoni", email = "nonnocicala+github@gmail.com" }
 ]
