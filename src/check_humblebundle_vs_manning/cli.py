@@ -1,5 +1,5 @@
 """
-check_bundle_vs_manning
+check_humblebundle_vs_manning
 
 Compares the title list of a Humble Bundle book bundle against the books in
 your logged-in Manning account, and prints which ones you already own vs.
@@ -10,11 +10,11 @@ Setup (once):
     uv run playwright install chromium
 
 Usage:
-    uv run check-bundle-vs-manning <bundle-url>
-    python check_bundle_vs_manning.py <bundle-url>   (repo root, no install)
+    uv run check-humblebundle-vs-manning <bundle-url>
+    python check_humblebundle_vs_manning.py <bundle-url>   (repo root, no install)
 
 Example:
-    uv run check-bundle-vs-manning https://www.humblebundle.com/books/\
+    uv run check-humblebundle-vs-manning https://www.humblebundle.com/books/\
 ultimate-ai-agents-and-applications-manning-books-bookbundle
 
 Flow:

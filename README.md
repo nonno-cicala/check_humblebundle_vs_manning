@@ -1,4 +1,4 @@
-# check-bundle-vs-manning
+# check-humblebundle-vs-manning
 
 Compares the title list of a Humble Bundle book bundle against the books in
 your Manning account, and prints which ones you already own and which new
@@ -17,19 +17,19 @@ Or without uv: `pip install playwright` then `playwright install chromium`.
 ## Usage
 
 ```sh
-uv run check-bundle-vs-manning <bundle-url>
+uv run check-humblebundle-vs-manning <bundle-url>
 ```
 
 Or, from the repo root without installing:
 
 ```sh
-python check_bundle_vs_manning.py <bundle-url>
+python check_humblebundle_vs_manning.py <bundle-url>
 ```
 
 Example:
 
 ```sh
-uv run check-bundle-vs-manning https://www.humblebundle.com/books/ultimate-ai-agents-and-applications-manning-books-bookbundle
+uv run check-humblebundle-vs-manning https://www.humblebundle.com/books/ultimate-ai-agents-and-applications-manning-books-bookbundle
 ```
 
 A Chromium window opens: the script scrapes the bundle, then your Manning
@@ -56,5 +56,5 @@ If Manning scraping fails, put your library titles (one per line) into
 
 ## Configuration
 
-Edit the constants at the top of `src/check_bundle_vs_manning/cli.py`:
+Edit the constants at the top of `src/check_humblebundle_vs_manning/cli.py`:
 `MANNING_LOGIN_URL`, `MATCH_THRESHOLD`, `STRICT_THRESHOLD`.
