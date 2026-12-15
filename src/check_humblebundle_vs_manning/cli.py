@@ -63,15 +63,42 @@ TIER_LABEL_RE = re.compile(r"^(\d+)\s*items?\s+for\s+(.+)$", re.IGNORECASE)
 def normalize(title: str) -> str:
     """Lowercase, strip punctuation/editions/extra words that vary by store."""
     t = title.lower().strip()
+    # drop short trailing parentheticals: store/imprint labels like "(Morgan)"
+    # or "(2nd Edition)" decorate Manning titles but not Humble card alts
+    t = _strip_trailing_parentheticals(t)
     t = re.sub(r"[^a-z0-9+# ]+", " ", t)        # drop punctuation, keep C++/C#
     t = re.sub(r"\b(\d+)(st|nd|rd|th) edition\b", r"\1 edition", t)
+    t = re.sub(r"\b(" + "|".join(SPOKEN_ORDINALS) + r") edition\b",
+               lambda m: str(SPOKEN_ORDINALS[m.group(1)]) + " edition", t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
+SPOKEN_ORDINALS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+    "eleventh": 11, "twelfth": 12,
+}
+
+
+def _strip_trailing_parentheticals(t: str) -> str:
+    """Remove trailing (...) groups of at most 2 words, e.g. imprint labels
+    like "Coding with AI (Morgan)". Longer parentheticals are real subtitle
+    material ("Real-World Functional Programming (with examples in F# and C#)")
+    and are kept."""
+    while True:
+        m = re.search(r"^(.*)\(([^()]+)\)\s*$", t)
+        if not m or len(m.group(2).split()) > 2:
+            return t.strip()
+        t = m.group(1)
+
+
 def base_title(title: str) -> str:
-    """Part before the first colon -- stores often truncate subtitles."""
-    return normalize(title.split(":")[0])
+    """Part before the first colon, minus edition markers -- stores often
+    truncate subtitles and label editions differently ("Second Edition" vs
+    "2nd Edition" vs plain)."""
+    t = normalize(title.split(":")[0])
+    return re.sub(r"\s+\d+ edition$", "", t).strip()
 
 
 def titles_match(a: str, b: str, threshold: float | None = None) -> bool:

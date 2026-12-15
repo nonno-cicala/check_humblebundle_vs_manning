@@ -51,6 +51,24 @@ def test_titles_match_substring_coverage_measures_container():
     assert titles_match(humble, manning, STRICT_THRESHOLD)
 
 
+def test_titles_match_imprint_parenthetical():
+    assert normalize("Coding with AI (Morgan)") == "coding with ai"
+    assert titles_match("Coding with AI", "Coding with AI (Morgan)",
+                        STRICT_THRESHOLD)
+    assert titles_match("Coding with AI (Morgan)", "Coding with AI",
+                        STRICT_THRESHOLD)
+
+
+def test_titles_match_spoken_vs_written_ordinals():
+    assert titles_match("AI Agents in Action, Second Edition",
+                        "AI Agents in Action, 2nd Edition", STRICT_THRESHOLD)
+    assert titles_match("AI Agents in Action, Second Edition",
+                        "AI Agents in Action", STRICT_THRESHOLD)
+    assert titles_match("AI Agents in Action",
+                        "AI Agents in Action, Second Edition", STRICT_THRESHOLD)
+    assert titles_match("Fluent Python, Third Edition", "Fluent Python 3rd Ed")
+
+
 def test_diff_bundle_fuzzy_vs_strict():
     bundle = ["Deep Learning", "Learning From Data"]
     library = ["Deep Learming"]
