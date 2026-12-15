@@ -5,6 +5,9 @@ your Manning account, and prints which ones you already own and which new
 titles the bundle would add -- including the bundle tier and price that
 includes each unowned title.
 
+Requires Python 3.10+ (CI tests the 3.10 floor and the pinned 3.14 dev
+version).
+
 ## Setup
 
 ```sh
@@ -12,7 +15,8 @@ uv sync
 uv run playwright install chromium
 ```
 
-Or without uv: `pip install playwright` then `playwright install chromium`.
+Or without uv: `pip install playwright` then `playwright install chromium`
+(the wheel does not ship browsers, so the install step is always required).
 
 ## Usage
 
@@ -23,7 +27,7 @@ uv run check-humblebundle-vs-manning <bundle-url>
 Or, from the repo root without installing:
 
 ```sh
-python check_humblebundle_vs_manning.py <bundle-url>
+python run_check_humblebundle_vs_manning.py <bundle-url>
 ```
 
 Example:

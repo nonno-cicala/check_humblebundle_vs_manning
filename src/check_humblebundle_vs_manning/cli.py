@@ -11,7 +11,7 @@ Setup (once):
 
 Usage:
     uv run check-humblebundle-vs-manning <bundle-url>
-    python check_humblebundle_vs_manning.py <bundle-url>   (repo root, no install)
+    python run_check_humblebundle_vs_manning.py <bundle-url>   (repo root, no install)
 
 Example:
     uv run check-humblebundle-vs-manning https://www.humblebundle.com/books/\
@@ -63,7 +63,7 @@ TIER_LABEL_RE = re.compile(r"^(\d+)\s*items?\s+for\s+(.+)$", re.IGNORECASE)
 def normalize(title: str) -> str:
     """Lowercase, strip punctuation/editions/extra words that vary by store."""
     t = title.lower().strip()
-    t = re.sub(r"[^a-z0-9 ]+", " ", t)          # drop punctuation
+    t = re.sub(r"[^a-z0-9+# ]+", " ", t)        # drop punctuation, keep C++/C#
     t = re.sub(r"\b(\d+)(st|nd|rd|th) edition\b", r"\1 edition", t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
@@ -75,28 +75,66 @@ def base_title(title: str) -> str:
 
 
 def titles_match(a: str, b: str, threshold: float | None = None) -> bool:
-    na, nb = normalize(a), normalize(b)
-    ba, bb = base_title(a), base_title(b)
+    return _titles_match(normalize(a), normalize(b), base_title(a), base_title(b),
+                         threshold)
+
+
+def _titles_match(na: str, nb: str, ba: str, bb: str,
+                  threshold: float | None) -> bool:
     if na == nb or ba == bb:
         return True
-    # substring check (one title contains the other)
-    if len(ba) >= 8 and len(bb) >= 8 and (ba in nb or bb in na):
-        return True
+    # substring check: one base title contained in the other title's full
+    # normalized form, with coverage measured against the container that was
+    # actually matched
+    if len(ba) >= 8 and len(bb) >= 8:
+        for contained, container in ((ba, nb), (bb, na)):
+            if contained in container and len(contained) >= 0.8 * len(container):
+                return True
+    t = MATCH_THRESHOLD if threshold is None else threshold
+    if t >= 1.0:
+        return False  # exact equality was already checked above
     ratio = difflib.SequenceMatcher(None, na, nb).ratio()
     base_ratio = difflib.SequenceMatcher(None, ba, bb).ratio()
-    t = MATCH_THRESHOLD if threshold is None else threshold
-    return ratio >= t or base_ratio >= 0.9
+    return ratio >= t or base_ratio >= t
 
 
 def diff_bundle(humble_titles: list[str], manning_titles: list[str],
                 threshold: float) -> tuple[list[str], list[str]]:
+    libs = [(normalize(lib), base_title(lib)) for lib in manning_titles]
+    exact = {n for n, _ in libs} | {b for _, b in libs}
     owned, added = [], []
     for title in humble_titles:
-        if any(titles_match(title, lib, threshold) for lib in manning_titles):
+        na, ba = normalize(title), base_title(title)
+        if (na in exact or ba in exact
+                or any(_titles_match(na, nb, ba, bb, threshold) for nb, bb in libs)):
             owned.append(title)
         else:
             added.append(title)
     return owned, added
+
+
+def read_library_file(path: Path) -> list[str]:
+    """Non-empty stripped lines of the manual library fallback file."""
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def group_added(added: list[str], tier_map: dict[str, str],
+                tiers: list[tuple[int, str]]) -> tuple[dict[str, list[str]], list[str]]:
+    """Split unowned titles into per-tier lists (tier order preserved) plus
+    titles with no known tier."""
+    grouped: dict[str, list[str]] = {}
+    ungrouped: list[str] = []
+    for t in added:
+        tier = tier_map.get(t)
+        if tier:
+            grouped.setdefault(tier, []).append(t)
+        else:
+            ungrouped.append(t)
+    ordered = {label: grouped[label] for label in (l for _, l in tiers)
+               if label in grouped}
+    ordered.update({k: v for k, v in grouped.items() if k not in ordered})
+    return ordered, ungrouped
 
 
 def scrape_humble_bundle(page, bundle_url: str):
@@ -104,7 +142,8 @@ def scrape_humble_bundle(page, bundle_url: str):
     cheapest tier that includes it.
 
     Returns (titles, tiers, tier_map); tiers is a list of
-    (item count, label, price) and tier_map maps title -> (label, price).
+    (item count, label) and tier_map maps title -> tier label (the label
+    includes the price, e.g. "13 items for 18,60 €").
     Bundles without tiers yield empty tiers/tier_map.
     """
     print(f"[1/3] Loading Humble bundle page: {bundle_url}")
@@ -172,31 +211,41 @@ def scrape_tiers(page, base_titles: list[str]):
         label = (btn.get_attribute("aria-label") or "").replace("\xa0", " ").strip()
         m = TIER_LABEL_RE.match(label)
         if m:
-            candidates.append((int(m.group(1)), label, m.group(2).strip(), btn))
+            candidates.append((int(m.group(1)), label, btn))
 
     seen_counts: set[int] = set()
     tiers = []
-    for count, label, price, btn in sorted(candidates, key=lambda c: c[0]):
+    for count, label, btn in sorted(candidates, key=lambda c: c[0]):
         if count not in seen_counts:
             seen_counts.add(count)
-            tiers.append((count, label, price, btn))
+            tiers.append((count, label, btn))
 
     if not tiers:
         return base_titles, [], {}
 
-    print("    tiers: " + " | ".join(label for _, label, _, _ in tiers))
+    print("    tiers: " + " | ".join(label for _, label, _ in tiers))
 
     titles = base_titles
-    tier_map: dict[str, tuple[str, str]] = {}
+    tier_map: dict[str, str] = {}
     max_count = tiers[-1][0]
-    for count, label, price, btn in tiers:
+    for count, label, btn in tiers:
         try:
-            btn.click(timeout=5000)
+            # re-query so a re-render does not leave a stale ElementHandle;
+            # compare with the same normalized label used to build tiers
+            fresh = btn
+            for cand in page.query_selector_all("button[aria-label]"):
+                cand_label = (cand.get_attribute("aria-label") or "") \
+                    .replace("\xa0", " ").strip()
+                if cand_label == label:
+                    fresh = cand
+                    break
+            fresh.click(timeout=5000)
         except Exception:
             try:
                 btn.evaluate("el => el.click()")
             except Exception:
-                print(f"    (tier '{label}' not clickable -- skipped)")
+                print(f"    WARNING: tier '{label}' not clickable -- its titles "
+                      "may be missing from the report")
                 continue
         page.wait_for_timeout(1500)
         shown = page.eval_on_selector_all(
@@ -204,12 +253,17 @@ def scrape_tiers(page, base_titles: list[str]):
             "els => els.map(el => (el.getAttribute('alt') || '').trim())"
             ".filter(Boolean)",
         )
+        if len(shown) != count:
+            print(f"    WARNING: tier '{label}' shows {len(shown)} items but "
+                  f"its button says {count} -- the click may not have "
+                  "filtered the list; skipping tier attribution for it")
+            continue
         if count == max_count and len(shown) >= len(titles):
             titles = shown
         for t in shown:
-            tier_map.setdefault(t, (label, price))
+            tier_map.setdefault(t, label)
 
-    return titles, [(c, l, p) for c, l, p, _ in tiers], tier_map
+    return titles, [(c, l) for c, l, _ in tiers], tier_map
 
 
 def scrape_manning_library(page) -> list[str]:
@@ -226,9 +280,21 @@ def scrape_manning_library(page) -> list[str]:
     if needs_login:
         print("    >>> Please log in manually in the browser window <<<")
         print("    >>> Then press Enter here to continue. <<<")
-        sys.stdin.readline()  # wait for user
+        if not sys.stdin.isatty():
+            print("    no interactive stdin available -- cannot wait for login")
+            return []
+        try:
+            if sys.stdin.readline() == "":  # EOF: no way to wait for the user
+                print("    no interactive stdin available -- cannot wait for login")
+                return []
+        except EOFError:
+            print("    no interactive stdin available -- cannot wait for login")
+            return []
         page.wait_for_timeout(2000)
-        if page.query_selector("input[type='password']"):
+        page.goto(MANNING_LOGIN_URL, wait_until="domcontentloaded")
+        page.wait_for_timeout(2000)
+        if ("login" in page.url.lower() or "signin" in page.url.lower()
+                or page.query_selector("input[type='password']")):
             print("    WARNING: still on the login page -- you may not be "
                   "signed in. Library scraping will likely fail.")
             return []
@@ -276,19 +342,32 @@ def main() -> None:
         )
         page = ctx.new_page()
 
-        humble_titles, tiers, tier_map = scrape_humble_bundle(page, bundle_url)
-        manning_titles = scrape_manning_library(page)
-        ctx.close()
+        humble_titles: list[str] = []
+        tiers: list[tuple[int, str]] = []
+        tier_map: dict[str, str] = {}
+        manning_titles: list[str] = []
+        try:
+            try:
+                humble_titles, tiers, tier_map = scrape_humble_bundle(page, bundle_url)
+            except Exception as exc:
+                print(f"WARNING: Humble bundle scrape failed ({exc})")
+            try:
+                manning_titles = scrape_manning_library(page)
+            except Exception as exc:
+                print(f"WARNING: Manning library scrape failed ({exc})")
+        finally:
+            ctx.close()
 
     # Fallback: manual library list
     if not manning_titles:
         print()
         print("Could not scrape Manning library automatically.")
         if FALLBACK_FILE.exists():
-            manning_titles = [
-                l.strip() for l in FALLBACK_FILE.read_text().splitlines()
-                if l.strip()
-            ]
+            manning_titles = read_library_file(FALLBACK_FILE)
+            if not manning_titles:
+                print(f"{FALLBACK_FILE} exists but contains no titles -- "
+                      "add your library titles (one per line) and re-run.")
+                sys.exit(1)
             print(f"Using {FALLBACK_FILE} ({len(manning_titles)} titles)")
         else:
             print("1) Visit manning.com, open your library/books page.")
@@ -309,7 +388,8 @@ def main() -> None:
     owned_fuzzy, _ = diff_bundle(humble_titles, manning_titles, MATCH_THRESHOLD)
     owned_strict, added_strict = diff_bundle(
         humble_titles, manning_titles, STRICT_THRESHOLD)
-    possible_titles = {t for t in added_strict if t in set(owned_fuzzy)}
+    owned_fuzzy_set = set(owned_fuzzy)
+    possible_titles = {t for t in added_strict if t in owned_fuzzy_set}
 
     print()
     print("=" * 60)
@@ -324,21 +404,13 @@ def main() -> None:
 
     print(f"\nWOULD ADD ({len(added_strict)}):")
     # Group by tier, cheapest tier first
-    grouped: dict[str, list[str]] = {}
-    ungrouped: list[str] = []
-    for t in added_strict:
-        tier = tier_map.get(t)
-        if tier:
-            grouped.setdefault(tier[0], []).append(t)
-        else:
-            ungrouped.append(t)
+    grouped, ungrouped = group_added(added_strict, tier_map, tiers)
 
-    for _, label, _ in tiers:
-        if label in grouped:
-            print(f"  {label}:")
-            for t in grouped[label]:
-                tag = " [POSSIBLE]" if t in possible_titles else ""
-                print(f"    [ ] {t}{tag}")
+    for label, group in grouped.items():
+        print(f"  {label}:")
+        for t in group:
+            tag = " [POSSIBLE]" if t in possible_titles else ""
+            print(f"    [ ] {t}{tag}")
     for t in ungrouped:
         tag = " [POSSIBLE]" if t in possible_titles else ""
         print(f"  [ ] {t}{tag}")
