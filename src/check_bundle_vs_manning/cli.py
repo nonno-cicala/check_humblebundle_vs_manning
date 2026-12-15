@@ -323,11 +323,25 @@ def main() -> None:
         print(f"  [x] {t}")
 
     print(f"\nWOULD ADD ({len(added_strict)}):")
+    # Group by tier, cheapest tier first
+    grouped: dict[str, list[str]] = {}
+    ungrouped: list[str] = []
     for t in added_strict:
-        tag = " [POSSIBLE]" if t in possible_titles else ""
         tier = tier_map.get(t)
-        suffix = f" -- {tier[0]}" if tier else ""
-        print(f"  [ ] {t}{tag}{suffix}")
+        if tier:
+            grouped.setdefault(tier[0], []).append(t)
+        else:
+            ungrouped.append(t)
+
+    for _, label, _ in tiers:
+        if label in grouped:
+            print(f"  {label}:")
+            for t in grouped[label]:
+                tag = " [POSSIBLE]" if t in possible_titles else ""
+                print(f"    [ ] {t}{tag}")
+    for t in ungrouped:
+        tag = " [POSSIBLE]" if t in possible_titles else ""
+        print(f"  [ ] {t}{tag}")
 
     print()
     if possible_titles:

@@ -40,9 +40,9 @@ directory that holds `browser-profile/` to reuse it.
 ## Output
 
 - `ALREADY OWNED` -- bundle titles already in your Manning library.
-- `WOULD ADD` -- bundle titles you don't own, each annotated with the tier
-  and price that includes it (e.g. `-- 35 items for 55,79 €`). Bundles
-  without tiers show no annotation.
+- `WOULD ADD` -- bundle titles you don't own, grouped by the tier and price
+  that includes them (e.g. `35 items for 55,79 €:`). Bundles without tiers
+  list them flat.
 - `[POSSIBLE]` -- the title matched the fuzzy threshold but not the strict
   one; you may already own it. Check manually.
 
