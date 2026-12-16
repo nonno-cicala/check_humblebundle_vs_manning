@@ -11,6 +11,7 @@ from check_humblebundle_vs_manning.cli import (
     PACKT,
     POSSIBLE,
     UNKNOWN,
+    ZENVA,
     base_title,
     build_publisher_map,
     bundle_publisher_from_text,
@@ -296,6 +297,7 @@ def test_publisher_class():
     assert publisher_class("Manning Publications") == MANNING
     assert publisher_class("Packt") == PACKT
     assert publisher_class("Packt Publishing") == PACKT
+    assert publisher_class("Zenva") == ZENVA
     assert publisher_class("Titan Books") == OTHER
     assert publisher_class("") == UNKNOWN
     assert publisher_class("   ") == UNKNOWN
@@ -306,6 +308,8 @@ def test_bundle_publisher_from_text():
         "Ultimate AI Agents and Applications Bundle by Manning") == "Manning"
     assert bundle_publisher_from_text("Level Up Your Linux Skills") == ""
     assert bundle_publisher_from_text("some-packt-books-bundle") == "Packt"
+    assert bundle_publisher_from_text(
+        "Humble Software Bundle: Learn Python with Zenva") == "Zenva"
 
 
 def test_extract_item_publishers():
@@ -335,36 +339,67 @@ def test_build_publisher_map_prefers_item_then_bundle_level():
 def test_check_ownership_routes_to_right_library():
     pm = {"A": "Manning", "B": "Packt", "C": "Titan Books"}
     owned, added, unverifiable, possible = check_ownership(
-        ["A", "B", "C"], pm, ["A", "Z"], ["B"])
+        ["A", "B", "C"], pm, {MANNING: ["A", "Z"], PACKT: ["B"]})
     assert owned == [("A", "Manning"), ("B", "Packt")]
     assert added == []
     assert unverifiable == [("C", "Titan Books")]
     assert possible == {}
 
 
+def test_check_ownership_routes_zenva_courses_to_zenva_library():
+    pm = {"Intro to SQL and Databases with MySQL": "Zenva",
+          "Learn Rust Programming for Beginners": "Zenva",
+          "Deep Learning": "Manning"}
+    owned, added, unverifiable, _ = check_ownership(
+        list(pm), pm,
+        {ZENVA: ["Intro to SQL and Databases with MySQL", "Deep Learning"]})
+    assert owned == [("Intro to SQL and Databases with MySQL", "Zenva")]
+    assert added == [("Learn Rust Programming for Beginners", "Zenva")]
+    # a Manning title is never checked against the Zenva library
+    assert unverifiable == [("Deep Learning", "Manning library unavailable")]
+
+
+def test_check_ownership_zenva_dash_variants_are_owned():
+    title = "Intermediate SQL - Create and Alter Databases"
+    owned, _, _, _ = check_ownership(
+        [title], {title: "Zenva"},
+        {ZENVA: ["Intermediate SQL \u2013 Create and Alter Databases"]})
+    assert owned == [(title, "Zenva")]
+
+
 def test_check_ownership_unknown_publisher_checked_against_both():
     pm = {"A": ""}
-    owned, _, _, _ = check_ownership(["A"], pm, ["A"], [])
+    owned, _, _, _ = check_ownership(["A"], pm, {MANNING: ["A"], PACKT: []})
     assert owned == [("A", "Manning")]
-    owned, _, _, _ = check_ownership(["A"], pm, [], ["A"])
+    owned, _, _, _ = check_ownership(["A"], pm, {MANNING: [], PACKT: ["A"]})
     assert owned == [("A", "Packt")]
-    owned, added, _, _ = check_ownership(["A"], pm, [], [])
+    owned, _, _, _ = check_ownership(["A"], pm, {PACKT: [], ZENVA: ["A"]})
+    assert owned == [("A", "Zenva")]
+    owned, added, _, _ = check_ownership(["A"], pm, {MANNING: [], PACKT: []})
     assert owned == []
     assert added == [("A", "?")]
 
 
 def test_check_ownership_unavailable_library_is_unverifiable():
     pm = {"A": "Packt", "B": "Manning"}
-    owned, added, unverifiable, _ = check_ownership(["A", "B"], pm, None, None)
+    owned, added, unverifiable, _ = check_ownership(
+        ["A", "B", "C"], {**pm, "C": "Zenva"},
+        {MANNING: None, PACKT: None, ZENVA: None})
     assert owned == []
     assert added == []
     assert unverifiable == [("A", "Packt library unavailable"),
-                            ("B", "Manning library unavailable")]
+                            ("B", "Manning library unavailable"),
+                            ("C", "Zenva library unavailable")]
+    # a library with no entry is unavailable too
+    _, _, unverifiable, _ = check_ownership(["A", "C"], {"A": "Packt", "C": ""}, {})
+    assert unverifiable == [("A", "Packt library unavailable"),
+                            ("C", "publisher unknown")]
 
 
 def test_check_ownership_partial_availability():
     pm = {"A": "Manning", "B": "Packt", "C": ""}
-    owned, added, unverifiable, _ = check_ownership(["A", "B", "C"], pm, ["A"], None)
+    owned, added, unverifiable, _ = check_ownership(
+        ["A", "B", "C"], pm, {MANNING: ["A"], PACKT: None})
     assert owned == [("A", "Manning")]
     assert added == [("C", "?")]
     assert unverifiable == [("B", "Packt library unavailable")]
@@ -373,7 +408,7 @@ def test_check_ownership_partial_availability():
 def test_check_ownership_fuzzy_match_is_possible():
     pm = {"Deep Learning": "Manning"}
     owned, added, _, possible = check_ownership(
-        ["Deep Learning"], pm, ["Deep Learming"], [])
+        ["Deep Learning"], pm, {MANNING: ["Deep Learming"], PACKT: []})
     assert owned == []
     assert added == [("Deep Learning", "Manning")]
     assert possible == {"Deep Learning": POSSIBLE}
@@ -382,7 +417,8 @@ def test_check_ownership_fuzzy_match_is_possible():
 def test_check_ownership_other_edition_is_new_edition():
     title = "Fluent Python, 3rd Edition"
     owned, added, _, possible = check_ownership(
-        [title], {title: ""}, ["Fluent Pithon"], ["Fluent Python, 2nd Edition"])
+        [title], {title: ""},
+        {MANNING: ["Fluent Pithon"], PACKT: ["Fluent Python, 2nd Edition"]})
     assert owned == []
     assert added == [(title, "?")]
     assert possible == {title: NEW_EDITION}
@@ -391,26 +427,28 @@ def test_check_ownership_other_edition_is_new_edition():
 def test_dump_titles_writes_compared_titles(tmp_path):
     path = tmp_path / "titles.json"
     cli._dump_titles(path, "https://example.com/b", ["A", "B"], {"A": "Manning"},
-                     ["Lib Ä"], None)
+                     {MANNING: ["Lib Ä"], PACKT: None})
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "bundle_url": "https://example.com/b",
         "bundle": [{"title": "A", "publisher": "Manning"},
                    {"title": "B", "publisher": ""}],
         "manning_library": ["Lib Ä"],
         "packt_library": None,
+        "zenva_library": None,
     }
 
 
 def test_dump_titles_unwritable_path_warns_instead_of_raising(tmp_path, capsys):
     path = tmp_path / "missing-dir" / "titles.json"
-    cli._dump_titles(path, "https://example.com/b", ["A"], {}, None, None)
+    cli._dump_titles(path, "https://example.com/b", ["A"], {}, {})
     assert not path.exists()
     assert "WARNING: could not write titles" in capsys.readouterr().out
 
 
 def test_check_ownership_empty_library_is_available():
     pm = {"A": "Manning"}
-    owned, added, unverifiable, _ = check_ownership(["A"], pm, [], None)
+    owned, added, unverifiable, _ = check_ownership(
+        ["A"], pm, {MANNING: [], PACKT: None})
     assert owned == []
     assert added == [("A", "Manning")]
     assert unverifiable == []
@@ -418,10 +456,12 @@ def test_check_ownership_empty_library_is_available():
 
 def test_publisher_needs_ignores_unknown_publisher():
     pm = {"A": "Manning", "B": ""}
-    assert publisher_needs(["A", "B"], pm) == (True, False)
+    assert publisher_needs(["A", "B"], pm) == {MANNING}
     pm = {"A": "Packt", "B": ""}
-    assert publisher_needs(["A", "B"], pm) == (False, True)
-    assert publisher_needs(["A"], {"A": ""}) == (False, False)
+    assert publisher_needs(["A", "B"], pm) == {PACKT}
+    pm = {"A": "Zenva", "B": "Titan Books"}
+    assert publisher_needs(["A", "B"], pm) == {ZENVA}
+    assert publisher_needs(["A"], {"A": ""}) == set()
 
 
 def test_free_port_raises_when_range_is_full(monkeypatch):
@@ -462,8 +502,8 @@ def test_wait_past_cloudflare_survives_transient_title_error():
     assert cli._wait_past_cloudflare(Page(), 1)
 
 
-def test_launch_packt_browser_terminates_process_when_cdp_connect_fails(monkeypatch,
-                                                                       tmp_path):
+def test_launch_cdp_browser_terminates_process_when_cdp_connect_fails(monkeypatch,
+                                                                     tmp_path):
     class FakeProc:
         def __init__(self):
             self.terminated = False
@@ -497,14 +537,128 @@ def test_launch_packt_browser_terminates_process_when_cdp_connect_fails(monkeypa
     class FakePW:
         chromium = FakeChromium()
 
-    monkeypatch.setattr(cli, "PACKT_PROFILE_DIR",
-                        tmp_path / "browser-profile-packt")
     monkeypatch.setattr(cli, "_free_port", lambda start=9333, tries=10: 9999)
     monkeypatch.setattr(cli, "_cdp_port_ready", lambda port: True)
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
 
     with pytest.raises(RuntimeError, match="Chromium did not start"):
-        cli._launch_packt_browser(FakePW())
+        cli._launch_cdp_browser(FakePW(), tmp_path / "browser-profile-packt")
 
     assert proc is not None
     assert proc.terminated
+
+
+class FakeSitePage:
+    """Minimal page for the sign-in flow: logged out, every page redirects
+    to the sign-up form, as academy.zenva.com does."""
+    REGISTER = "https://academy.zenva.com/wp-login.php?action=register"
+
+    def __init__(self):
+        self.logged_in = False
+        self.visited = []
+        self.url = "about:blank"
+
+    def goto(self, url, wait_until=None):
+        self.visited.append(url)
+        login_form = url.startswith(cli.ZENVA_LOGIN_URL)
+        self.url = url if self.logged_in or login_form else self.REGISTER
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def title(self):
+        return "Zenva Academy"
+
+    def inner_text(self, selector):
+        return ""
+
+    def query_selector(self, selector):
+        return None if self.logged_in else object()
+
+
+def test_open_signed_in_shows_login_form_instead_of_redirect(monkeypatch):
+    page = FakeSitePage()
+
+    def log_in():
+        page.logged_in = True
+        return True
+
+    monkeypatch.setattr(cli, "_wait_for_enter", log_in)
+    assert cli._open_signed_in(page, "Zenva", cli.ZENVA_PURCHASED_URL,
+                               cli.ZENVA_LOGIN_URL)
+    assert page.visited == [cli.ZENVA_PURCHASED_URL, cli.ZENVA_LOGIN_URL,
+                            cli.ZENVA_PURCHASED_URL]
+
+
+def test_open_signed_in_gives_up_without_interactive_stdin(monkeypatch):
+    monkeypatch.setattr(cli, "_wait_for_enter", lambda: False)
+    page = FakeSitePage()
+    assert not cli._open_signed_in(page, "Zenva", cli.ZENVA_PURCHASED_URL,
+                                   cli.ZENVA_LOGIN_URL)
+
+
+def test_open_signed_in_skips_login_when_already_signed_in():
+    page = FakeSitePage()
+    page.logged_in = True
+    assert cli._open_signed_in(page, "Zenva", cli.ZENVA_PURCHASED_URL,
+                               cli.ZENVA_LOGIN_URL)
+    assert page.visited == [cli.ZENVA_PURCHASED_URL]
+
+
+@pytest.mark.parametrize("logs_in, expected", [
+    (True, ["Grokking Algorithms"]),
+    (False, None),
+])
+def test_scrape_manning_library_waits_for_manual_login(monkeypatch, logs_in,
+                                                       expected):
+    class Page:
+        url = "https://login.manning.com/login"
+
+        def goto(self, url, wait_until=None):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def query_selector(self, selector):
+            return None
+
+        def eval_on_selector_all(self, selector, js):
+            return ["Grokking Algorithms"]
+
+    page = Page()
+
+    def wait_for_enter():
+        if logs_in:
+            page.url = cli.MANNING_LOGIN_URL  # the dashboard, once signed in
+        return logs_in
+
+    monkeypatch.setattr(cli, "_wait_for_enter", wait_for_enter)
+    assert cli.scrape_manning_library(page) == expected
+
+
+@pytest.mark.parametrize("list_present, expected", [
+    (True, ["Intro to SQL and Databases with MySQL",
+            "Humble Bundle – Learn Python Development 2025 – Tier 3"]),
+    (False, None),
+])
+def test_scrape_zenva_library_reads_course_cards(monkeypatch, list_present,
+                                                 expected):
+    class Page:
+        def wait_for_selector(self, selector, state=None, timeout=None):
+            assert selector == cli.ZENVA_COURSE_LIST
+            if not list_present:
+                raise cli.PlaywrightError("Timeout 15000ms exceeded")
+
+        def eval_on_selector_all(self, selector, js):
+            assert selector == cli.ZENVA_COURSE_TITLES
+            return expected
+
+    @cli.contextlib.contextmanager
+    def fake_cdp_page(pw, profile_dir):
+        assert profile_dir == cli.ZENVA_PROFILE_DIR
+        yield Page()
+
+    monkeypatch.setattr(cli, "_cdp_page", fake_cdp_page)
+    monkeypatch.setattr(cli, "_open_signed_in", lambda *args: True)
+    assert cli.scrape_zenva_library(pw=None) == expected

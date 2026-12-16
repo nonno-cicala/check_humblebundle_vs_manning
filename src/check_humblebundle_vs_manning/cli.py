@@ -1,10 +1,10 @@
 """
 check_humblebundle_vs_manning
 
-Compares the title list of a Humble Bundle book bundle against the books you
-own -- on Manning and/or Packt, depending on which publisher the bundle
-contains -- and prints which ones you already own vs. which new titles the
-bundle would add.
+Compares the title list of a Humble Bundle book or course bundle against
+what you own -- on Manning, Packt and/or Zenva, depending on which publishers
+the bundle contains -- and prints which ones you already own vs. which new
+titles the bundle would add.
 
 Setup (once):
     uv sync                      # installs playwright (or: pip install playwright)
@@ -22,28 +22,34 @@ Example:
 ultimate-ai-agents-and-applications-manning-books-bookbundle
     uv run check-humblebundle-vs-manning https://www.humblebundle.com/software/\
 level-up-your-linux-skills-software
+    uv run check-humblebundle-vs-manning https://www.humblebundle.com/software/\
+the-ultimate-linux-programming-bundle-software
 
 Flow:
     1. A Chromium window opens. The script scrapes the Humble bundle titles
-       and detects each title's publisher (Manning or Packt) from the data
-       embedded in the bundle page.
+       and detects each title's publisher (Manning, Packt or Zenva) from the
+       data embedded in the bundle page.
     2. Manning titles are checked against your Manning account; Packt titles
-       against your Packt subscription library (subscription.packtpub.com),
-       which runs in a separately launched browser because Cloudflare rejects
+       against your Packt subscription library (subscription.packtpub.com);
+       Zenva courses against your Zenva Academy purchased courses. Packt and
+       Zenva run in separately launched browsers because Cloudflare rejects
        the ones Playwright starts itself. Log in manually in the window on
-       the first run -- sessions are saved in ./browser-profile (Manning)
-       and ./browser-profile-packt (Packt) so later runs need no login.
+       the first run -- sessions are saved in ./browser-profile (Manning),
+       ./browser-profile-packt (Packt) and ./browser-profile-zenva (Zenva)
+       so later runs need no login.
     3. It prints: OWNED / WOULD ADD. Unowned titles show the bundle tier and
        price that includes them, and are tagged [POSSIBLE] when they only
        match the fuzzy threshold. Titles whose publisher library could not be
        loaded are listed under UNVERIFIED.
 
-browser-profile/, browser-profile-packt/, my_library.txt (Manning) and
-my_packt_library.txt (Packt) are created in the current working directory.
+The browser-profile*/ directories and the fallback files my_library.txt
+(Manning), my_packt_library.txt (Packt) and my_zenva_library.txt (Zenva) live
+in the current working directory.
 Config: edit the constants below.
 """
 
 import argparse
+import contextlib
 import difflib
 import json
 import re
@@ -74,12 +80,19 @@ PACKT_OWNED_URL = "https://subscription.packtpub.com/owned"
 PACKT_OWNED_API = ("https://subscription.packtpub.com/api/entitlements/users/me/owned"
                    "?sort=createdAt%3Adesc&search=&limit={limit}&offset={offset}")
 
+# Zenva Academy: every course and redeemed bundle you own. Logged out, it
+# redirects to the sign-up form, so the user is sent to the login form instead.
+ZENVA_PURCHASED_URL = "https://academy.zenva.com/purchased-courses/"
+ZENVA_LOGIN_URL = "https://academy.zenva.com/wp-login.php"
+
 PROFILE_DIR = Path.cwd() / "browser-profile"
-# Packt uses its own profile: its check runs in a separately launched browser
-# (see scrape_packt_library), which cannot share the Manning profile.
+# Packt and Zenva use their own profiles: their checks run in separately
+# launched browsers (see _cdp_page), which cannot share the Manning profile.
 PACKT_PROFILE_DIR = Path.cwd() / "browser-profile-packt"
+ZENVA_PROFILE_DIR = Path.cwd() / "browser-profile-zenva"
 FALLBACK_FILE = Path.cwd() / "my_library.txt"             # Manning titles
 PACKT_FALLBACK_FILE = Path.cwd() / "my_packt_library.txt"  # Packt titles
+ZENVA_FALLBACK_FILE = Path.cwd() / "my_zenva_library.txt"  # Zenva courses
 
 # How similar two titles must be (0-1) to be reported as a possible match,
 # tagged [POSSIBLE] in the output. Only exact matches (see _same_work) count
@@ -90,14 +103,27 @@ MATCH_THRESHOLD = 0.82
 TIER_LABEL_RE = re.compile(r"^(\d+)\s*items?\s+for\s+(.+)$", re.IGNORECASE)
 
 # Publisher routing: each bundle title is checked against the library of its
-# publisher. UNKNOWN (detection failed) is checked against both libraries.
+# publisher. UNKNOWN (detection failed) is checked against every loaded
+# library. A publisher's class is the lowercase name searched for in it.
 MANNING = "manning"
 PACKT = "packt"
+ZENVA = "zenva"
 OTHER = "other"
 UNKNOWN = "unknown"
 
-# Cloudflare interstitial markers; subscription.packtpub.com challenges
-# automated browsers, and the check may loop.
+# Publishers whose library can be checked, in report order, with the name
+# shown for each.
+LIBRARY_NAMES = {MANNING: "Manning", PACKT: "Packt", ZENVA: "Zenva"}
+
+# Manual fallback file for each library, and the page to copy titles from.
+FALLBACKS = {
+    MANNING: (FALLBACK_FILE, MANNING_LOGIN_URL),
+    PACKT: (PACKT_FALLBACK_FILE, PACKT_OWNED_URL),
+    ZENVA: (ZENVA_FALLBACK_FILE, ZENVA_PURCHASED_URL),
+}
+
+# Cloudflare interstitial markers; subscription.packtpub.com and
+# academy.zenva.com challenge automated browsers, and the check may loop.
 CLOUDFLARE_MARKERS = (
     "just a moment", "attention required", "security verification",
     "verifying you are human", "checking your browser",
@@ -305,25 +331,18 @@ def group_added(added: list[str], tier_map: dict[str, str],
 # ------------------------- publisher detection ----------------------------
 
 def publisher_class(raw: str) -> str:
-    """Classify a publisher name as MANNING, PACKT, OTHER, or UNKNOWN."""
+    """Classify a publisher name as one of LIBRARY_NAMES, OTHER, or UNKNOWN."""
     low = (raw or "").strip().lower()
     if not low:
         return UNKNOWN
-    if "manning" in low:
-        return MANNING
-    if "packt" in low:
-        return PACKT
-    return OTHER
+    return next((cls for cls in LIBRARY_NAMES if cls in low), OTHER)
 
 
 def bundle_publisher_from_text(text: str) -> str:
-    """'Manning'/'Packt'/'' from a single text (bundle title, URL slug, ...)."""
+    """'Manning'/'Packt'/'Zenva'/'' from a single text (bundle title, URL
+    slug, ...)."""
     low = text.lower()
-    if "manning" in low:
-        return "Manning"
-    if "packt" in low:
-        return "Packt"
-    return ""
+    return next((name for cls, name in LIBRARY_NAMES.items() if cls in low), "")
 
 
 def detect_bundle_publisher(page, blob: str, bundle_url: str) -> str:
@@ -427,10 +446,11 @@ def build_publisher_map(titles: list[str], item_publishers: dict[str, str],
 
 
 def publisher_needs(humble_titles: list[str],
-                    publisher_map: dict[str, str]) -> tuple[bool, bool]:
-    """Return (needs_manning, needs_packt) only for positive publisher hits."""
+                    publisher_map: dict[str, str]) -> set[str]:
+    """Libraries (LIBRARY_NAMES keys) the bundle needs, from positive
+    publisher hits only: an UNKNOWN publisher loads no library."""
     classes = {publisher_class(publisher_map.get(t, "")) for t in humble_titles}
-    return MANNING in classes, PACKT in classes
+    return classes & LIBRARY_NAMES.keys()
 
 
 # ------------------------- bundle scraping --------------------------------
@@ -575,6 +595,24 @@ def scrape_tiers(page, base_titles: list[str]):
     return titles, [(c, l) for c, l, _ in tiers], tier_map
 
 
+# ------------------------- manual sign-in ---------------------------------
+
+def _wait_for_enter() -> bool:
+    """Wait for the user to press Enter; False when stdin is not interactive."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return sys.stdin.readline() != ""
+    except EOFError:
+        return False
+
+
+def _on_login_page(page) -> bool:
+    url = page.url.lower()
+    return ("login" in url or "signin" in url
+            or page.query_selector("input[type='password']") is not None)
+
+
 # ------------------------- Manning library --------------------------------
 
 def scrape_manning_library(page) -> list[str] | None:
@@ -583,29 +621,16 @@ def scrape_manning_library(page) -> list[str] | None:
     page.goto(MANNING_LOGIN_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(2000)  # let the SSO redirect settle
 
-    needs_login = (
-        "login" in page.url.lower()
-        or "signin" in page.url.lower()
-        or page.query_selector("input[type='password']")
-    )
-    if needs_login:
+    if _on_login_page(page):
         print("    >>> Please log in manually in the browser window <<<")
         print("    >>> Then press Enter here to continue. <<<")
-        if not sys.stdin.isatty():
-            print("    no interactive stdin available -- cannot wait for login")
-            return None
-        try:
-            if sys.stdin.readline() == "":  # EOF: no way to wait for the user
-                print("    no interactive stdin available -- cannot wait for login")
-                return None
-        except EOFError:
+        if not _wait_for_enter():
             print("    no interactive stdin available -- cannot wait for login")
             return None
         page.wait_for_timeout(2000)
         page.goto(MANNING_LOGIN_URL, wait_until="domcontentloaded")
         page.wait_for_timeout(2000)
-        if ("login" in page.url.lower() or "signin" in page.url.lower()
-                or page.query_selector("input[type='password']")):
+        if _on_login_page(page):
             print("    WARNING: still on the login page -- you may not be "
                   "signed in. Library scraping will likely fail.")
             return None
@@ -632,17 +657,7 @@ def scrape_manning_library(page) -> list[str] | None:
     )
 
 
-# ------------------------- Packt library ----------------------------------
-
-def _wait_for_enter() -> bool:
-    """Wait for the user to press Enter; False when stdin is not interactive."""
-    if not sys.stdin.isatty():
-        return False
-    try:
-        return sys.stdin.readline() != ""
-    except EOFError:
-        return False
-
+# ------------------- separately launched browser (Packt, Zenva) ------------
 
 def _wait_past_cloudflare(page, timeout_s: int) -> bool:
     """Poll until the Cloudflare interstitial is gone."""
@@ -690,24 +705,25 @@ def _cdp_port_ready(port: int) -> bool:
         return False
 
 
-def _launch_packt_browser(pw):
+def _launch_cdp_browser(pw, profile_dir: Path):
     """Launch a clean Chromium and connect over the DevTools protocol (CDP).
 
-    Cloudflare's challenge on subscription.packtpub.com rejects the browsers
-    Playwright launches itself -- its automation flags are detected and the
-    check loops -- but passes a browser launched without them and attached
-    via CDP. --no-sandbox mirrors what Playwright passes for its own
-    browsers (the browser sandbox is unavailable in locked-down environments);
-    launching without it would crash the browser and dump core here.
-    Returns (process, browser); the caller must terminate the process.
+    Cloudflare's challenge on subscription.packtpub.com and academy.zenva.com
+    rejects the browsers Playwright launches itself -- its automation flags
+    are detected and the check loops -- but passes a browser launched without
+    them and attached via CDP. --no-sandbox mirrors what Playwright passes for
+    its own browsers (the browser sandbox is unavailable in locked-down
+    environments); launching without it would crash the browser and dump
+    core here. Returns (process, browser); the caller must terminate the
+    process.
     """
     exe = pw.chromium.executable_path
     port = _free_port()
     args = [exe, f"--remote-debugging-port={port}",
-            f"--user-data-dir={PACKT_PROFILE_DIR}",
+            f"--user-data-dir={profile_dir}",
             "--disable-blink-features=AutomationControlled",
             "--no-first-run", "--no-default-browser-check", "--no-sandbox"]
-    stderr_log = PACKT_PROFILE_DIR.with_suffix(".stderr.log")
+    stderr_log = profile_dir.with_suffix(".stderr.log")
     proc = None
     exit_code = None
     try:
@@ -742,50 +758,77 @@ def _launch_packt_browser(pw):
             except Exception:
                 exit_code = proc.poll()
         raise RuntimeError(
-            f"Chromium did not start for the Packt check "
-            f"(exit code {exit_code}); stderr log: {stderr_log}") from exc
+            f"Chromium did not start (exit code {exit_code}); "
+            f"stderr log: {stderr_log}") from exc
 
+
+@contextlib.contextmanager
+def _cdp_page(pw, profile_dir: Path):
+    """A page in a cleanly-launched browser (see _launch_cdp_browser) whose
+    session is kept in profile_dir; the browser is shut down on exit."""
+    proc, browser = _launch_cdp_browser(pw, profile_dir)
+    try:
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+        yield ctx.new_page()
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def _open_signed_in(page, site: str, url: str,
+                    login_url: str | None = None) -> bool:
+    """Open url past the Cloudflare check, first asking the user to log in
+    when the site redirects to its login page. login_url, if given, is shown
+    for that instead of wherever the site redirected. False when the page
+    could not be opened signed in."""
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_timeout(3000)
+    if not _wait_past_cloudflare(page, 60):
+        print(f"    WARNING: Cloudflare is blocking the {site} page.")
+        return False
+    if not _on_login_page(page):
+        return True
+
+    if login_url:
+        page.goto(login_url, wait_until="domcontentloaded")
+    print("    >>> Please log in manually in the browser window <<<")
+    print("    >>> Then press Enter here to continue. <<<")
+    if not _wait_for_enter():
+        print("    no interactive stdin available -- cannot wait for login")
+        return False
+    page.wait_for_timeout(2000)
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_timeout(3000)
+    if not _wait_past_cloudflare(page, 60):
+        print(f"    WARNING: Cloudflare is blocking the {site} page.")
+        return False
+    if _on_login_page(page):
+        print(f"    WARNING: still on the login page -- {site} library "
+              "scraping will likely fail.")
+        return False
+    return True
+
+
+# ------------------------- Packt library ----------------------------------
 
 def scrape_packt_library(pw) -> list[str] | None:
     """Pull the titles you own from the Packt subscription site.
 
-    Runs in a cleanly-launched browser over CDP (see _launch_packt_browser)
+    Runs in a cleanly-launched browser over CDP (see _launch_cdp_browser)
     so the Cloudflare check passes; the session is saved in
     browser-profile-packt so later runs need no login.
     """
     print("Loading Packt subscription library (log in if prompted)...")
-    proc, browser = _launch_packt_browser(pw)
-    try:
-        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = ctx.new_page()
-        page.goto(PACKT_OWNED_URL, wait_until="domcontentloaded")
-        page.wait_for_timeout(3000)
-
-        if not _wait_past_cloudflare(page, 60):
-            print("    WARNING: Cloudflare is blocking the Packt page.")
+    with _cdp_page(pw, PACKT_PROFILE_DIR) as page:
+        if not _open_signed_in(page, "Packt", PACKT_OWNED_URL):
             return None
-
-        needs_login = (
-            "login" in page.url.lower()
-            or "signin" in page.url.lower()
-            or page.query_selector("input[type='password']")
-        )
-        if needs_login:
-            print("    >>> Please log in manually in the browser window <<<")
-            print("    >>> Then press Enter here to continue. <<<")
-            if not _wait_for_enter():
-                print("    no interactive stdin available -- cannot wait "
-                      "for login")
-                return None
-            page.wait_for_timeout(2000)
-            page.goto(PACKT_OWNED_URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(3000)
-            if ("login" in page.url.lower() or "signin" in page.url.lower()
-                    or page.query_selector("input[type='password']")):
-                print("    WARNING: still on the login page -- Packt library "
-                      "scraping will likely fail.")
-                return None
-
         try:
             page.wait_for_selector(".product-card .product-title", timeout=15000)
         except Exception:
@@ -801,16 +844,6 @@ def scrape_packt_library(pw) -> list[str] | None:
         # keep what the API returned and add whatever the page shows
         print("    scraping the owned page as well to fill in missing titles")
         return _merge_titles(titles, _scrape_packt_owned_titles(page) or [])
-    finally:
-        try:
-            browser.close()
-        except Exception:
-            pass
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
 
 
 def _packt_total_pages(page) -> int | None:
@@ -1002,37 +1035,76 @@ def _scrape_packt_owned_titles(page) -> list[str] | None:
     return unique
 
 
+# ------------------------- Zenva library ----------------------------------
+
+# Every purchased course is a WooCommerce product card in this list, all
+# rendered at once (no pagination or lazy loading). A redeemed Humble bundle
+# tier is a card too ("Learning Pathway"), next to the cards of its courses.
+ZENVA_COURSE_LIST = "section.zva-purchased-courses"
+ZENVA_COURSE_TITLES = (f"{ZENVA_COURSE_LIST} li.product "
+                       ".woocommerce-loop-product__title")
+
+
+def scrape_zenva_library(pw) -> list[str] | None:
+    """Pull your course titles from Zenva Academy's purchased-courses page.
+
+    Runs in a cleanly-launched browser over CDP (see _launch_cdp_browser)
+    so the Cloudflare check passes; the session is saved in
+    browser-profile-zenva so later runs need no login.
+    """
+    print("Loading Zenva purchased courses (log in if prompted)...")
+    with _cdp_page(pw, ZENVA_PROFILE_DIR) as page:
+        if not _open_signed_in(page, "Zenva", ZENVA_PURCHASED_URL,
+                               ZENVA_LOGIN_URL):
+            return None
+        try:
+            page.wait_for_selector(ZENVA_COURSE_LIST, state="attached",
+                                   timeout=15000)
+        except PlaywrightError:
+            print("    WARNING: the purchased-courses list did not appear -- "
+                  "the page layout may have changed")
+            return None
+        # textContent, not innerText: the page upper-cases titles with CSS
+        titles = page.eval_on_selector_all(
+            ZENVA_COURSE_TITLES,
+            "els => els.map(el => (el.textContent || '').trim()).filter(Boolean)")
+    print(f"    found {len(titles)} purchased titles on Zenva")
+    return titles
+
+
 # ------------------------- ownership diff ---------------------------------
 
 def check_ownership(humble_titles: list[str], publisher_map: dict[str, str],
-                    manning_titles: list[str] | None,
-                    packt_titles: list[str] | None):
+                    libraries: dict[str, list[str] | None]):
     """Route each bundle title to its publisher's library and diff.
 
-    Manning and Packt titles are checked against their own library; titles
-    with an unknown publisher are checked against both; titles from other
-    publishers (or whose library could not be loaded) are reported as
+    libraries maps a publisher class (a LIBRARY_NAMES key) to your titles
+    there, or to None (or no entry) when that library could not be loaded.
+    Each title is checked against its publisher's library; titles with an
+    unknown publisher are checked against every loaded library; titles from
+    other publishers (or whose library could not be loaded) are reported as
     unverifiable.
 
     Returns (owned, added, unverifiable, possible):
-      owned        -- list of (title, source), source in {"Manning", "Packt"}
-      added        -- list of (title, checked), checked in {"Manning", "Packt", "?"}
+      owned        -- list of (title, source), source the library name
+                      ("Manning", "Packt", "Zenva") it was found in
+      added        -- list of (title, checked), checked the library name, or
+                      "?" for an unknown publisher
       unverifiable -- list of (title, note)
       possible     -- {title: NEW_EDITION or POSSIBLE} for added titles that
                       closely match a library title
     """
-    manning_ok = manning_titles is not None
-    packt_ok = packt_titles is not None
+    loaded = [cls for cls in LIBRARY_NAMES if libraries.get(cls) is not None]
 
-    manning_check = [t for t in humble_titles
-                    if manning_ok
-                    and publisher_class(publisher_map.get(t, "")) in (MANNING, UNKNOWN)]
-    packt_check = [t for t in humble_titles
-                   if packt_ok
-                   and publisher_class(publisher_map.get(t, "")) in (PACKT, UNKNOWN)]
+    def route(title: str) -> list[str]:
+        """Loaded libraries the title is checked against."""
+        cls = publisher_class(publisher_map.get(title, ""))
+        return loaded if cls == UNKNOWN else [c for c in loaded if c == cls]
 
-    m_levels = library_match_levels(manning_check, manning_titles or [])
-    p_levels = library_match_levels(packt_check, packt_titles or [])
+    routes = {t: route(t) for t in humble_titles}
+    levels = {cls: library_match_levels(
+                  [t for t in humble_titles if cls in routes[t]], libraries[cls])
+              for cls in loaded}
 
     owned: list[tuple[str, str]] = []
     added: list[tuple[str, str]] = []
@@ -1042,30 +1114,21 @@ def check_ownership(humble_titles: list[str], publisher_map: dict[str, str],
     for t in humble_titles:
         raw = publisher_map.get(t, "")
         cls = publisher_class(raw)
-        can_manning = manning_ok and cls in (MANNING, UNKNOWN)
-        can_packt = packt_ok and cls in (PACKT, UNKNOWN)
-        if not can_manning and not can_packt:
+        if not routes[t]:
             if cls == OTHER:
                 note = raw
-            elif cls == MANNING:
-                note = "Manning library unavailable"
-            elif cls == PACKT:
-                note = "Packt library unavailable"
-            else:  # UNKNOWN publisher and no library available
+            elif cls == UNKNOWN:  # and no library available
                 note = "publisher unknown"
+            else:
+                note = f"{LIBRARY_NAMES[cls]} library unavailable"
             unverifiable.append((t, note))
             continue
-        checks = []
-        if can_manning:
-            checks.append(("Manning", m_levels.get(t)))
-        if can_packt:
-            checks.append(("Packt", p_levels.get(t)))
-        source = next((name for name, level in checks if level == OWNED), None)
+        checks = [(c, levels[c].get(t)) for c in routes[t]]
+        source = next((c for c, level in checks if level == OWNED), None)
         if source:
-            owned.append((t, source))
+            owned.append((t, LIBRARY_NAMES[source]))
         else:
-            checked = "?" if cls == UNKNOWN else ("Manning" if can_manning else "Packt")
-            added.append((t, checked))
+            added.append((t, "?" if cls == UNKNOWN else LIBRARY_NAMES[cls]))
             hint = strongest_level(level for _, level in checks)
             if hint:
                 possible[t] = hint
@@ -1090,16 +1153,15 @@ def _load_fallback(path: Path, site: str, url: str) -> list[str] | None:
 
 
 def _dump_titles(path: Path, bundle_url: str, humble_titles: list[str],
-                 publisher_map: dict[str, str], manning_titles: list[str] | None,
-                 packt_titles: list[str] | None) -> None:
+                 publisher_map: dict[str, str],
+                 libraries: dict[str, list[str] | None]) -> None:
     """Write the titles that were compared to a JSON file, as material for
     title-matching regression tests."""
     data = {
         "bundle_url": bundle_url,
         "bundle": [{"title": t, "publisher": publisher_map.get(t, "")}
                    for t in humble_titles],
-        "manning_library": manning_titles,
-        "packt_library": packt_titles,
+        **{f"{cls}_library": libraries.get(cls) for cls in LIBRARY_NAMES},
     }
     try:
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
@@ -1118,7 +1180,7 @@ HINT_TAGS = {NEW_EDITION: " [POSSIBLE NEW EDITION]", POSSIBLE: " [POSSIBLE]"}
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Check which titles of a Humble bundle you already own "
-                    "on Manning and/or Packt.",
+                    "on Manning, Packt and/or Zenva.",
         epilog="Example: %(prog)s https://www.humblebundle.com/books/<bundle-slug>")
     parser.add_argument("bundle_url", metavar="bundle-url")
     parser.add_argument(
@@ -1145,9 +1207,9 @@ def main() -> None:
         tiers: list[tuple[int, str]] = []
         tier_map: dict[str, str] = {}
         publisher_map: dict[str, str] = {}
-        manning_titles: list[str] | None = None
-        manning_needed = False
-        packt_needed = False
+        needed: set[str] = set()
+        # publisher class -> library titles; None when it could not be loaded
+        libraries: dict[str, list[str] | None] = {}
         try:
             try:
                 humble_titles, tiers, tier_map, publisher_map = \
@@ -1155,32 +1217,34 @@ def main() -> None:
             except Exception as exc:
                 print(f"WARNING: Humble bundle scrape failed ({exc})")
 
-            manning_needed, packt_needed = publisher_needs(
-                humble_titles, publisher_map)
+            needed = publisher_needs(humble_titles, publisher_map)
 
-            if manning_needed:
+            if MANNING in needed:
                 try:
-                    manning_titles = scrape_manning_library(page)
+                    libraries[MANNING] = scrape_manning_library(page)
                 except Exception as exc:
                     print(f"WARNING: Manning library scrape failed ({exc})")
         finally:
             ctx.close()
 
-        # Phase 2: Packt, in a cleanly-launched browser over CDP -- Cloudflare
-        # rejects the browsers Playwright launches itself (see
-        # _launch_packt_browser). Its session lives in browser-profile-packt/.
-        packt_titles: list[str] | None = None
-        if packt_needed:
-            try:
-                packt_titles = scrape_packt_library(pw)
-            except Exception as exc:
-                print(f"WARNING: Packt library scrape failed ({exc})")
+        # Phase 2: Packt and Zenva, each in a cleanly-launched browser over
+        # CDP -- Cloudflare rejects the browsers Playwright launches itself
+        # (see _launch_cdp_browser). Their sessions live in
+        # browser-profile-packt/ and browser-profile-zenva/.
+        for cls, scrape in ((PACKT, scrape_packt_library),
+                            (ZENVA, scrape_zenva_library)):
+            if cls in needed:
+                try:
+                    libraries[cls] = scrape(pw)
+                except Exception as exc:
+                    print(f"WARNING: {LIBRARY_NAMES[cls]} library scrape "
+                          f"failed ({exc})")
 
     # Manual fallback files for libraries that could not be scraped
-    if manning_needed and manning_titles is None:
-        manning_titles = _load_fallback(FALLBACK_FILE, "Manning", MANNING_LOGIN_URL)
-    if packt_needed and packt_titles is None:
-        packt_titles = _load_fallback(PACKT_FALLBACK_FILE, "Packt", PACKT_OWNED_URL)
+    for cls in LIBRARY_NAMES:
+        if cls in needed and libraries.get(cls) is None:
+            path, url = FALLBACKS[cls]
+            libraries[cls] = _load_fallback(path, LIBRARY_NAMES[cls], url)
 
     if not humble_titles:
         print("Could not scrape Humble titles -- the page layout may have "
@@ -1188,18 +1252,17 @@ def main() -> None:
               "scrape_humble_bundle().")
         sys.exit(1)
 
-    if (manning_needed or packt_needed) \
-            and manning_titles is None and packt_titles is None:
+    if needed and all(libraries.get(cls) is None for cls in needed):
         # No library data at all -- the fallback instructions were printed above
         sys.exit(1)
 
     if args.dump_titles:
         _dump_titles(args.dump_titles, bundle_url, humble_titles, publisher_map,
-                     manning_titles, packt_titles)
+                     libraries)
 
     # ------------------------- diff ----------------------------------------
     owned, added, unverifiable, possible = check_ownership(
-        humble_titles, publisher_map, manning_titles, packt_titles)
+        humble_titles, publisher_map, libraries)
 
     class_counts: dict[str, int] = {}
     for t in humble_titles:
@@ -1209,24 +1272,23 @@ def main() -> None:
     print()
     print("=" * 60)
     parts = [f"Humble bundle: {len(humble_titles)} titles"]
-    for cls, label in ((MANNING, "Manning"), (PACKT, "Packt"),
+    for cls, label in (*LIBRARY_NAMES.items(),
                        (OTHER, "Other"), (UNKNOWN, "Unknown")):
         if class_counts.get(cls):
             parts.append(f"{label}: {class_counts[cls]}")
     print(" | ".join(parts))
-    lib_parts = []
-    if manning_titles is not None:
-        lib_parts.append(f"Your Manning library: {len(manning_titles)} titles")
-    if packt_titles is not None:
-        lib_parts.append(f"Your Packt library: {len(packt_titles)} titles")
+    loaded = {cls: libraries[cls] for cls in LIBRARY_NAMES
+              if libraries.get(cls) is not None}
+    lib_parts = [f"Your {LIBRARY_NAMES[cls]} library: {len(titles)} titles"
+                 for cls, titles in loaded.items()]
     if lib_parts:
         print(" | ".join(lib_parts))
     print(f"Possible-match threshold: {MATCH_THRESHOLD}")
     print("=" * 60)
 
-    # Source tags are only shown when both libraries are in play; a
+    # Source tags are only shown when several libraries are in play; a
     # single-publisher bundle keeps the compact original format.
-    show_tags = manning_titles is not None and packt_titles is not None
+    show_tags = len(loaded) > 1
 
     print(f"\nALREADY OWNED ({len(owned)}):")
     for t, source in owned:
