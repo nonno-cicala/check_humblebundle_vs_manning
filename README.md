@@ -78,7 +78,7 @@ from the directory that holds those folders to reuse them.
   be detected, or whose library could not be loaded.
 
 A title counts as owned only on an exact match, after ignoring case,
-punctuation and short imprint labels like `(Morgan)`. One side may also leave
+punctuation and short imprint or format labels like `(Morgan)` or `[Video]`. One side may also leave
 out the subtitle after a colon or the edition. Two titles with different
 subtitles or different editions are never counted as owned: they are tagged
 `[POSSIBLE]` or `[POSSIBLE NEW EDITION]` instead.

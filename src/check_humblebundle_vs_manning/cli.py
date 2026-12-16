@@ -135,7 +135,8 @@ CLOUDFLARE_TITLE_MARKERS = ("verifica", "quasi")
 def normalize(title: str) -> str:
     """Lowercase, strip punctuation/editions/extra words that vary by store."""
     # drop short trailing parentheticals: store/imprint labels like "(Morgan)"
-    # or "(2nd Edition)" decorate Manning titles but not Humble card alts
+    # or "(2nd Edition)" on Manning titles and "[Video]" on Packt titles are
+    # missing from Humble card alts
     return _canonical(_strip_trailing_parentheticals(title.lower().strip()))
 
 
@@ -160,13 +161,14 @@ _EDITION = re.compile(r"\b(\d+) edition\b")
 
 
 def _strip_trailing_parentheticals(t: str) -> str:
-    """Remove trailing (...) groups of at most 2 words, e.g. imprint labels
-    like "Coding with AI (Morgan)". Longer parentheticals are real subtitle
-    material ("Real-World Functional Programming (with examples in F# and C#)")
-    and are kept."""
+    """Remove trailing (...) or [...] groups of at most 2 words, e.g. imprint
+    labels like "Coding with AI (Morgan)" or Packt's format label
+    "Ubuntu Server Mastery - Real-World Linux Admin Skills [Video]". Longer
+    parentheticals are real subtitle material ("Real-World Functional
+    Programming (with examples in F# and C#)") and are kept."""
     while True:
-        m = re.search(r"^(.*)\(([^()]+)\)\s*$", t)
-        if not m or len(m.group(2).split()) > 2:
+        m = re.search(r"^(.*)(?:\(([^()]+)\)|\[([^\[\]]+)\])\s*$", t)
+        if not m or len((m.group(2) or m.group(3)).split()) > 2:
             return t.strip()
         t = m.group(1)
 

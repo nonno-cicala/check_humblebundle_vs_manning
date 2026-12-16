@@ -116,6 +116,15 @@ def test_match_level_imprint_parenthetical():
     assert match_level("Coding with AI (Morgan)", "Coding with AI") == OWNED
 
 
+def test_match_level_packt_video_label():
+    # Packt's owned API titles video courses "... [Video]"; Humble omits it
+    humble = "Ubuntu Server Mastery - Real-World Linux Admin Skills"
+    assert normalize(humble + " [Video]") == normalize(humble)
+    assert match_level(humble, humble + " [Video]") == OWNED
+    assert match_level("Debian Server Mastery - Hands-On Linux Administration",
+                       humble + " [Video]") is None
+
+
 def test_match_level_spoken_vs_written_ordinals():
     assert match_level("AI Agents in Action, Second Edition",
                        "AI Agents in Action, 2nd Edition") == OWNED
