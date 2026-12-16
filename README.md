@@ -40,6 +40,9 @@ Or, from the repo root without installing:
 python run_check_humblebundle_vs_manning.py <bundle-url>
 ```
 
+Add `--dump-titles titles.json` to also save the bundle and library titles
+that were compared, for example to turn a wrong match into a test case.
+
 Examples:
 
 ```sh
@@ -62,14 +65,21 @@ to reuse them.
 - `WOULD ADD` -- bundle titles you don't own, grouped by the tier and price
   that includes them (e.g. `35 items for 55,79 €:`). Bundles without tiers
   list them flat.
-- `[POSSIBLE]` -- the title matched the fuzzy threshold but not the strict
-  one; you may already own it. Check manually.
+- `[POSSIBLE]` -- a title in your library is similar but not identical
+  (similarity at least `MATCH_THRESHOLD`); you may already own it. Check
+  manually.
+- `[POSSIBLE NEW EDITION]` -- a similar title in your library states a
+  different edition ("2nd Edition" vs "3rd Edition"): you probably own an
+  earlier or later edition of the book.
 - `UNVERIFIED` -- titles that could not be checked: from a publisher that is
   neither Manning nor Packt (e.g. `Titan Books`), whose publisher could not be
   detected, or whose library could not be loaded.
 
-The comparison runs twice: fuzzy (`MATCH_THRESHOLD = 0.82`) and strict
-(`STRICT_THRESHOLD = 1.0`).
+A title counts as owned only on an exact match, after ignoring case,
+punctuation and short imprint labels like `(Morgan)`. One side may also leave
+out the subtitle after a colon or the edition. Two titles with different
+subtitles or different editions are never counted as owned: they are tagged
+`[POSSIBLE]` or `[POSSIBLE NEW EDITION]` instead.
 
 ## Fallback
 
@@ -90,4 +100,4 @@ your owned titles into `my_packt_library.txt` (one per line), and re-run.
 ## Configuration
 
 Edit the constants at the top of `src/check_humblebundle_vs_manning/cli.py`:
-`MANNING_LOGIN_URL`, `PACKT_OWNED_URL`, `MATCH_THRESHOLD`, `STRICT_THRESHOLD`.
+`MANNING_LOGIN_URL`, `PACKT_OWNED_URL`, `MATCH_THRESHOLD`.

@@ -1,33 +1,36 @@
+import json
+
 import pytest
 
 import check_humblebundle_vs_manning.cli as cli
 from check_humblebundle_vs_manning.cli import (
     MANNING,
-    MATCH_THRESHOLD,
+    NEW_EDITION,
     OTHER,
+    OWNED,
     PACKT,
-    STRICT_THRESHOLD,
+    POSSIBLE,
     UNKNOWN,
     base_title,
     build_publisher_map,
     bundle_publisher_from_text,
     check_ownership,
-    diff_bundle,
-    diff_bundle_both_thresholds,
     extract_item_publishers,
     group_added,
+    library_match_levels,
+    loose_base_title,
+    match_level,
     normalize,
     publisher_class,
     publisher_needs,
     read_library_file,
-    titles_match,
 )
 
 
 def test_normalize_keeps_language_characters():
     assert normalize("C++ in Depth") == "c++ in depth"
     assert normalize("C# in Depth") == "c# in depth"
-    assert not titles_match("C++ in Depth", "C# in Depth", STRICT_THRESHOLD)
+    assert match_level("C++ in Depth", "C# in Depth") != OWNED
 
 
 def test_normalize_strips_punctuation_and_edition_suffixes():
@@ -39,71 +42,241 @@ def test_base_title_drops_subtitle():
     assert base_title("Learning Python: The Fine Art of Programming") == "learning python"
 
 
-def test_titles_match_exact_and_base():
-    assert titles_match("Fluent Python", "Fluent Python")
-    assert titles_match("Fluent Python: 2nd Edition", "Fluent Python")
-    assert titles_match("FLUENT PYTHON", "fluent python")
+def test_loose_base_title_drops_dash_joined_subtitle():
+    title = "Ubuntu Server Mastery - Real-World Linux Admin Skills"
+    assert loose_base_title(title) == "ubuntu server mastery"
+    assert loose_base_title("Docker Deep Dive – Zero to Docker") == "docker deep dive"
+    assert base_title(title) == "ubuntu server mastery real world linux admin skills"
 
 
-def test_titles_match_rejects_related_but_distinct_titles():
-    assert not titles_match("Deep Learning", "Deep Learning with TensorFlow")
-    assert not titles_match("Machine Learning", "Machine Learning Recipes")
+def test_loose_base_title_keeps_hyphenated_words():
+    assert loose_base_title("Real-World Functional Programming with Examples in F# and C#") \
+        == "real world functional programming with examples in f# and c#"
 
 
-def test_titles_match_threshold_boundary():
-    assert titles_match("Deep Learning", "Deep Learming", MATCH_THRESHOLD)
-    assert not titles_match("Deep Learning", "Deep Learming", STRICT_THRESHOLD)
+def test_dash_joined_subtitle_match_is_possible_only():
+    owned = "Ubuntu Server Mastery - Real-World Linux Admin Skills"
+    assert match_level(owned, "Ubuntu Server Mastery") == POSSIBLE
+    assert match_level("Ubuntu Server Mastery", owned) == POSSIBLE
+    assert library_match_levels(["Ubuntu Server Mastery"], [owned]) == {
+        "Ubuntu Server Mastery": POSSIBLE}
 
 
-def test_titles_match_substring_coverage():
-    assert titles_match("Deep Learning", "Deep Learning 2", STRICT_THRESHOLD)
+def test_dash_joined_subtitle_never_owned_for_distinct_books():
+    for a, b in (("Python - The Complete Guide", "Python - Data Analysis Basics"),
+                 ("Machine Learning - Volume 1", "Machine Learning - Volume 2")):
+        assert match_level(a, b) == POSSIBLE
 
 
-def test_titles_match_substring_coverage_measures_container():
+def test_dash_joined_edition_is_owned():
+    assert match_level("Mastering Kubernetes - Fourth Edition",
+                       "Mastering Kubernetes") == OWNED
+
+
+def test_match_level_exact_and_base():
+    assert match_level("Fluent Python", "Fluent Python") == OWNED
+    assert match_level("Fluent Python: 2nd Edition", "Fluent Python") == OWNED
+    assert match_level("FLUENT PYTHON", "fluent python") == OWNED
+
+
+def test_match_level_subtitle_missing_on_one_side_is_owned():
+    assert match_level("Deep Learning: A Practitioner's Approach",
+                       "Deep Learning") == OWNED
+    assert match_level("Deep Learning: with Python", "Deep Learning with Python") == OWNED
+
+
+def test_match_level_different_subtitles_are_possible_only():
+    assert match_level("Python: The Complete Guide",
+                       "Python: Data Analysis Basics") == POSSIBLE
+
+
+def test_match_level_rejects_related_but_distinct_titles():
+    assert match_level("Deep Learning", "Deep Learning with TensorFlow") is None
+    assert match_level("Machine Learning", "Machine Learning Recipes") is None
+
+
+def test_match_level_threshold_boundary():
+    assert match_level("Deep Learning", "Deep Learming") == POSSIBLE
+
+
+def test_match_level_containment_is_possible_only():
+    assert match_level("Deep Learning", "Deep Learning 2") == POSSIBLE
+
+
+def test_match_level_containment_measures_container():
     humble = "Machine Learning Complete Course with Scikit-Learn"
     manning = "Machine Learning Complete: Course with Scikit-Learn TensorFlow"
-    assert titles_match(humble, manning, STRICT_THRESHOLD)
+    assert match_level(humble, manning) == POSSIBLE
 
 
-def test_titles_match_imprint_parenthetical():
+def test_match_level_imprint_parenthetical():
     assert normalize("Coding with AI (Morgan)") == "coding with ai"
-    assert titles_match("Coding with AI", "Coding with AI (Morgan)",
-                        STRICT_THRESHOLD)
-    assert titles_match("Coding with AI (Morgan)", "Coding with AI",
-                        STRICT_THRESHOLD)
+    assert match_level("Coding with AI", "Coding with AI (Morgan)") == OWNED
+    assert match_level("Coding with AI (Morgan)", "Coding with AI") == OWNED
 
 
-def test_titles_match_spoken_vs_written_ordinals():
-    assert titles_match("AI Agents in Action, Second Edition",
-                        "AI Agents in Action, 2nd Edition", STRICT_THRESHOLD)
-    assert titles_match("AI Agents in Action, Second Edition",
-                        "AI Agents in Action", STRICT_THRESHOLD)
-    assert titles_match("AI Agents in Action",
-                        "AI Agents in Action, Second Edition", STRICT_THRESHOLD)
-    assert titles_match("Fluent Python, Third Edition", "Fluent Python 3rd Ed")
+def test_match_level_spoken_vs_written_ordinals():
+    assert match_level("AI Agents in Action, Second Edition",
+                       "AI Agents in Action, 2nd Edition") == OWNED
+    assert match_level("AI Agents in Action, Second Edition",
+                       "AI Agents in Action") == OWNED
+    assert match_level("AI Agents in Action",
+                       "AI Agents in Action, Second Edition") == OWNED
+    assert match_level("Fluent Python, Third Edition", "Fluent Python 3rd Ed") == POSSIBLE
 
 
-def test_diff_bundle_fuzzy_vs_strict():
-    bundle = ["Deep Learning", "Learning From Data"]
-    library = ["Deep Learming"]
-    owned_fuzzy, added_fuzzy = diff_bundle(bundle, library, MATCH_THRESHOLD)
-    owned_strict, added_strict = diff_bundle(bundle, library, STRICT_THRESHOLD)
-    assert owned_fuzzy == ["Deep Learning"]
-    assert added_fuzzy == ["Learning From Data"]
-    assert owned_strict == []
-    assert added_strict == bundle
+@pytest.mark.parametrize("a, b", [
+    ("Fluent Python, 2nd Edition", "Fluent Python, Third Edition"),
+    ("Mastering Python - Second Edition", "Mastering Python - Third Edition"),
+    ("Python Machine Learning (2nd Edition)", "Python Machine Learning (3rd Edition)"),
+    ("Python Crash Course, 2023 Edition", "Python Crash Course, 2024 Edition"),
+])
+def test_match_level_different_editions_are_new_edition(a, b):
+    assert match_level(a, b) == NEW_EDITION
+    assert match_level(b, a) == NEW_EDITION
 
 
-def test_diff_bundle_empty_library():
-    owned, added = diff_bundle(["A", "B"], [], MATCH_THRESHOLD)
-    assert owned == []
-    assert added == ["A", "B"]
+def test_match_level_edition_stated_on_one_side_is_owned():
+    assert match_level("Grokking Algorithms",
+                       "Grokking Algorithms, Second Edition") == OWNED
+
+
+def test_library_match_levels_keeps_strongest_level():
+    bundle = ["Deep Learning", "Fluent Python, 3rd Edition", "Learning From Data"]
+    library = ["Deep Learming", "Deep Learning 2", "Deep Learning",
+               "Fluent Pithon", "Fluent Python, 2nd Edition"]
+    assert library_match_levels(bundle, library) == {
+        "Deep Learning": OWNED,
+        "Fluent Python, 3rd Edition": NEW_EDITION,
+    }
+
+
+def test_library_match_levels_empty_library():
+    assert library_match_levels(["A", "B"], []) == {}
 
 
 def test_read_library_file(tmp_path):
     path = tmp_path / "my_library.txt"
     path.write_text("Deep Learning\n\n  Fluent Python  \n\n", encoding="utf-8")
     assert read_library_file(path) == ["Deep Learning", "Fluent Python"]
+
+
+def test_packt_api_titles_prefers_display_title_and_skips_junk():
+    payload = {"data": [
+        {"simplifiedProduct": {"title": "Ubuntu Server Mastery - Real-World "
+                                        "Linux Admin Skills [Video]"},
+         "productName": "Ubuntu Server Mastery - Real-World Linux Admin Skills"},
+        {"productName": "Fallback Name"},
+        {"simplifiedProduct": {}},
+        "junk",
+    ]}
+    assert cli._packt_api_titles(payload) == [
+        "Ubuntu Server Mastery - Real-World Linux Admin Skills [Video]",
+        "Fallback Name",
+    ]
+
+
+def test_fetch_packt_owned_titles_via_api_pages_and_dedupes(monkeypatch):
+    monkeypatch.setattr(cli, "PACKT_API_PAGE_SIZE", 3)
+
+    class FakePage:
+        def __init__(self):
+            self.calls = []
+
+        def evaluate(self, js, url):
+            self.calls.append(url)
+            if "offset=0" in url:
+                return {"count": 4, "data": [
+                    {"productName": "A"}, {"productName": "A"},
+                    {"productName": "B"}]}
+            return {"count": 4, "data": [{"productName": "C"}]}
+
+    page = FakePage()
+    assert cli._fetch_packt_owned_titles_via_api(page) == (["A", "B", "C"], True)
+    assert len(page.calls) == 2
+
+
+def test_fetch_packt_owned_titles_via_api_handles_server_page_cap():
+    class FakePage:  # asked for 100 per page, the server sends at most 20
+        def evaluate(self, js, url):
+            offset = int(url.split("offset=")[1])
+            return {"count": 50, "data": [{"productName": f"Book {i}"}
+                                          for i in range(offset, min(offset + 20, 50))]}
+
+    titles, complete = cli._fetch_packt_owned_titles_via_api(FakePage())
+    assert titles == [f"Book {i}" for i in range(50)]
+    assert complete
+
+
+def test_fetch_packt_owned_titles_via_api_without_count_reads_to_empty_page():
+    class FakePage:
+        def evaluate(self, js, url):
+            if "offset=0" in url:
+                return {"data": [{"productName": "A"}, {"productName": "B"}]}
+            return {"data": []}
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) == (["A", "B"], True)
+
+
+def test_fetch_packt_owned_titles_via_api_flags_shortfall():
+    class FakePage:
+        def evaluate(self, js, url):
+            if "offset=0" in url:
+                return {"count": 10, "data": [{"productName": "A"}]}
+            return {"count": 10, "data": []}
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) == (["A"], False)
+
+
+def test_fetch_packt_owned_titles_via_api_shortfall_counts_items_not_titles():
+    class FakePage:  # one item has no usable title, but nothing is missing
+        def evaluate(self, js, url):
+            return {"count": 2, "data": [{"productName": "A"}, {"productName": ""}]}
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) == (["A"], True)
+
+
+def test_fetch_packt_owned_titles_via_api_returns_none_when_evaluate_raises():
+    class FakePage:
+        def evaluate(self, js, url):
+            raise cli.PlaywrightError("Execution context was destroyed")
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) is None
+
+
+def test_merge_titles_adds_only_missing_titles():
+    assert cli._merge_titles(["Fluent Python", "Deep Learning"],
+                             ["FLUENT PYTHON", "Grokking Algorithms"]) == [
+        "Fluent Python", "Deep Learning", "Grokking Algorithms"]
+
+
+def test_merge_titles_keeps_other_parenthesized_edition():
+    assert cli._merge_titles(["Python Machine Learning (2nd Edition)"],
+                             ["Python Machine Learning (3rd Edition)"]) == [
+        "Python Machine Learning (2nd Edition)",
+        "Python Machine Learning (3rd Edition)"]
+
+
+def test_fetch_packt_owned_titles_via_api_keeps_parenthesized_editions():
+    owned = ["Python Machine Learning (2nd Edition)",
+             "Python Machine Learning (3rd Edition)"]
+
+    class FakePage:
+        def evaluate(self, js, url):
+            return {"count": 2, "data": [{"productName": t} for t in owned]}
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) == (owned, True)
+    assert library_match_levels(["Python Machine Learning, 3rd Edition"],
+                                owned) == {
+        "Python Machine Learning, 3rd Edition": OWNED}
+
+
+def test_fetch_packt_owned_titles_via_api_returns_none_on_error():
+    class FakePage:
+        def evaluate(self, js, url):
+            return {"error": "HTTP 401"}
+
+    assert cli._fetch_packt_owned_titles_via_api(FakePage()) is None
 
 
 def test_group_added_orders_by_tier_and_keeps_ungrouped():
@@ -166,7 +339,7 @@ def test_check_ownership_routes_to_right_library():
     assert owned == [("A", "Manning"), ("B", "Packt")]
     assert added == []
     assert unverifiable == [("C", "Titan Books")]
-    assert possible == set()
+    assert possible == {}
 
 
 def test_check_ownership_unknown_publisher_checked_against_both():
@@ -203,7 +376,36 @@ def test_check_ownership_fuzzy_match_is_possible():
         ["Deep Learning"], pm, ["Deep Learming"], [])
     assert owned == []
     assert added == [("Deep Learning", "Manning")]
-    assert possible == {"Deep Learning"}
+    assert possible == {"Deep Learning": POSSIBLE}
+
+
+def test_check_ownership_other_edition_is_new_edition():
+    title = "Fluent Python, 3rd Edition"
+    owned, added, _, possible = check_ownership(
+        [title], {title: ""}, ["Fluent Pithon"], ["Fluent Python, 2nd Edition"])
+    assert owned == []
+    assert added == [(title, "?")]
+    assert possible == {title: NEW_EDITION}
+
+
+def test_dump_titles_writes_compared_titles(tmp_path):
+    path = tmp_path / "titles.json"
+    cli._dump_titles(path, "https://example.com/b", ["A", "B"], {"A": "Manning"},
+                     ["Lib Ä"], None)
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "bundle_url": "https://example.com/b",
+        "bundle": [{"title": "A", "publisher": "Manning"},
+                   {"title": "B", "publisher": ""}],
+        "manning_library": ["Lib Ä"],
+        "packt_library": None,
+    }
+
+
+def test_dump_titles_unwritable_path_warns_instead_of_raising(tmp_path, capsys):
+    path = tmp_path / "missing-dir" / "titles.json"
+    cli._dump_titles(path, "https://example.com/b", ["A"], {}, None, None)
+    assert not path.exists()
+    assert "WARNING: could not write titles" in capsys.readouterr().out
 
 
 def test_check_ownership_empty_library_is_available():
@@ -220,23 +422,6 @@ def test_publisher_needs_ignores_unknown_publisher():
     pm = {"A": "Packt", "B": ""}
     assert publisher_needs(["A", "B"], pm) == (False, True)
     assert publisher_needs(["A"], {"A": ""}) == (False, False)
-
-
-def test_diff_bundle_both_thresholds_matches_split_thresholds():
-    bundle = ["Deep Learning", "Learning From Data"]
-    library = ["Deep Learming"]
-
-    assert diff_bundle_both_thresholds(bundle, library) == (
-        diff_bundle(bundle, library, MATCH_THRESHOLD)[0],
-        diff_bundle(bundle, library, STRICT_THRESHOLD)[0],
-    )
-
-
-def test_diff_bundle_both_thresholds_strict_substring_match():
-    owned_fuzzy, owned_strict = diff_bundle_both_thresholds(
-        ["Deep Learning"], ["Deep Learning 2"])
-    assert owned_fuzzy == ["Deep Learning"]
-    assert owned_strict == ["Deep Learning"]
 
 
 def test_free_port_raises_when_range_is_full(monkeypatch):

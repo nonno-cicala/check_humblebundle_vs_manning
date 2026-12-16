@@ -14,6 +14,9 @@ Usage:
     uv run check-humblebundle-vs-manning <bundle-url>
     python run_check_humblebundle_vs_manning.py <bundle-url>   (repo root, no install)
 
+    --dump-titles FILE   also write the bundle and library titles to FILE
+                         (JSON), e.g. to build title-matching tests
+
 Example:
     uv run check-humblebundle-vs-manning https://www.humblebundle.com/books/\
 ultimate-ai-agents-and-applications-manning-books-bookbundle
@@ -40,6 +43,7 @@ my_packt_library.txt (Packt) are created in the current working directory.
 Config: edit the constants below.
 """
 
+import argparse
 import difflib
 import json
 import re
@@ -49,7 +53,9 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 # ------------------------- config -----------------------------------------
@@ -61,6 +67,13 @@ MANNING_LOGIN_URL = "https://www.manning.com/dashboard"
 # Packt subscription: the page listing the titles/content you own.
 PACKT_OWNED_URL = "https://subscription.packtpub.com/owned"
 
+# The owned page loads its list from this entitlement API. Fetching it
+# directly is more reliable than clicking through the page's pagination,
+# which the site itself renders incorrectly (items skipped, duplicates in
+# the reported count).
+PACKT_OWNED_API = ("https://subscription.packtpub.com/api/entitlements/users/me/owned"
+                   "?sort=createdAt%3Adesc&search=&limit={limit}&offset={offset}")
+
 PROFILE_DIR = Path.cwd() / "browser-profile"
 # Packt uses its own profile: its check runs in a separately launched browser
 # (see scrape_packt_library), which cannot share the Manning profile.
@@ -68,12 +81,10 @@ PACKT_PROFILE_DIR = Path.cwd() / "browser-profile-packt"
 FALLBACK_FILE = Path.cwd() / "my_library.txt"             # Manning titles
 PACKT_FALLBACK_FILE = Path.cwd() / "my_packt_library.txt"  # Packt titles
 
-# How close two titles must be to count as the same book (0-1). The check
-# runs twice -- fuzzy (MATCH_THRESHOLD) and strict (STRICT_THRESHOLD).
-# Titles owned under the fuzzy threshold but not the strict one are tagged
-# [POSSIBLE] in the output (likely false negatives).
+# How similar two titles must be (0-1) to be reported as a possible match,
+# tagged [POSSIBLE] in the output. Only exact matches (see _same_work) count
+# as owned; this threshold never makes a title owned.
 MATCH_THRESHOLD = 0.82
-STRICT_THRESHOLD = 1.0
 
 # Tier buttons on Humble bundle pages are labelled like "13 items for 18,60 €"
 TIER_LABEL_RE = re.compile(r"^(\d+)\s*items?\s+for\s+(.+)$", re.IGNORECASE)
@@ -97,16 +108,19 @@ CLOUDFLARE_TITLE_MARKERS = ("verifica", "quasi")
 
 def normalize(title: str) -> str:
     """Lowercase, strip punctuation/editions/extra words that vary by store."""
-    t = title.lower().strip()
     # drop short trailing parentheticals: store/imprint labels like "(Morgan)"
     # or "(2nd Edition)" decorate Manning titles but not Humble card alts
-    t = _strip_trailing_parentheticals(t)
-    t = re.sub(r"[^a-z0-9+# ]+", " ", t)        # drop punctuation, keep C++/C#
+    return _canonical(_strip_trailing_parentheticals(title.lower().strip()))
+
+
+def _canonical(t: str) -> str:
+    """Drop punctuation (keeping C++/C#), write edition markers as
+    "N edition" and collapse whitespace."""
+    t = re.sub(r"[^a-z0-9+# ]+", " ", t)
     t = re.sub(r"\b(\d+)(st|nd|rd|th) edition\b", r"\1 edition", t)
     t = re.sub(r"\b(" + "|".join(SPOKEN_ORDINALS) + r") edition\b",
                lambda m: str(SPOKEN_ORDINALS[m.group(1)]) + " edition", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+    return re.sub(r"\s+", " ", t).strip()
 
 
 SPOKEN_ORDINALS = {
@@ -114,6 +128,9 @@ SPOKEN_ORDINALS = {
     "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
     "eleventh": 11, "twelfth": 12,
 }
+
+# An edition marker as _canonical() writes it ("2 edition", "2024 edition").
+_EDITION = re.compile(r"\b(\d+) edition\b")
 
 
 def _strip_trailing_parentheticals(t: str) -> str:
@@ -128,93 +145,137 @@ def _strip_trailing_parentheticals(t: str) -> str:
         t = m.group(1)
 
 
+def _edition(title: str) -> int | None:
+    """Edition number the title states, including in a trailing
+    "(2nd Edition)" that normalize() drops; None when it states none."""
+    m = _EDITION.search(_canonical(title.lower()))
+    return int(m.group(1)) if m else None
+
+
+def _without_edition(t: str) -> str:
+    return re.sub(r"\s+", " ", _EDITION.sub(" ", t)).strip()
+
+
 def base_title(title: str) -> str:
     """Part before the first colon, minus edition markers -- stores often
     truncate subtitles and label editions differently ("Second Edition" vs
-    "2nd Edition" vs plain)."""
-    t = normalize(title.split(":")[0])
-    return re.sub(r"\s+\d+ edition$", "", t).strip()
+    "2nd Edition" vs plain). The edition number is compared separately."""
+    return _without_edition(normalize(title.split(":")[0]))
 
 
-def titles_match(a: str, b: str, threshold: float | None = None) -> bool:
-    return _titles_match(normalize(a), normalize(b), base_title(a), base_title(b),
-                         threshold)
+def _subtitle(title: str) -> str:
+    """Part after the first colon, minus edition markers; "" if none."""
+    _, colon, rest = title.partition(":")
+    return _without_edition(normalize(rest)) if colon else ""
 
 
-def _titles_match(na: str, nb: str, ba: str, bb: str,
-                  threshold: float | None) -> bool:
-    if na == nb or ba == bb:
+# " - ", " \u2013 " or " \u2014 " between a title and its subtitle; hyphenated words
+# ("Real-World") have no surrounding spaces and are left alone.
+_DASH_SUBTITLE = re.compile(r"\s+[-\u2013\u2014]\s+")
+
+
+def loose_base_title(title: str) -> str:
+    """base_title that also drops a dash-joined subtitle, as in Packt's
+    "Ubuntu Server Mastery - Real-World Linux Admin Skills". A dash is too
+    ambiguous to trust for a strict match ("Python - The Complete Guide" vs
+    "Python - Data Analysis Basics", "... - Volume 1" vs "... - Volume 2"),
+    so this key only ever yields a fuzzy match."""
+    return base_title(_DASH_SUBTITLE.split(title, maxsplit=1)[0])
+
+
+class _TitleKeys(NamedTuple):
+    """Comparison keys for one title, computed once per title."""
+    norm: str             # whole title, normalized -- fuzzy similarity
+    base: str             # base_title
+    subtitle: str         # _subtitle
+    loose: str            # loose_base_title -- fuzzy matches only
+    edition: int | None   # _edition
+
+
+def _title_keys(title: str) -> _TitleKeys:
+    return _TitleKeys(normalize(title), base_title(title), _subtitle(title),
+                      loose_base_title(title), _edition(title))
+
+
+def _library_key(title: str) -> tuple[str, int | None]:
+    """De-duplication key for library titles. normalize() drops a trailing
+    "(2nd Edition)", so the edition is kept alongside it -- owning two
+    editions must not collapse into one."""
+    return normalize(title), _edition(title)
+
+
+# How a bundle title matches a library title, strongest first.
+OWNED = "owned"              # same book and edition
+NEW_EDITION = "new edition"  # close match, but the titles state different editions
+POSSIBLE = "possible"        # close match; check manually
+MATCH_LEVELS = (OWNED, NEW_EDITION, POSSIBLE)
+
+
+def _same_work(a: _TitleKeys, b: _TitleKeys) -> bool:
+    """Strict identity, editions aside: the same main title with the same
+    subtitle, or with the subtitle missing on one side (stores often drop
+    it). Two different subtitles are never trusted ("Python: The Complete
+    Guide" vs "Python: Data Analysis Basics")."""
+    if a.base == b.base and (a.subtitle == b.subtitle
+                             or not a.subtitle or not b.subtitle):
         return True
-    # substring check: one base title contained in the other title's full
-    # normalized form, with coverage measured against the container that was
-    # actually matched
-    if len(ba) >= 8 and len(bb) >= 8:
-        for contained, container in ((ba, nb), (bb, na)):
+    # same words with the colon elsewhere ("Deep Learning: with Python")
+    return f"{a.base} {a.subtitle}".strip() == f"{b.base} {b.subtitle}".strip()
+
+
+def _fuzzy_match(a: _TitleKeys, b: _TitleKeys) -> bool:
+    if a.loose == b.loose:
+        return True
+    # one base title contained in the other title's full normalized form,
+    # with coverage measured against the container that was actually matched
+    if len(a.base) >= 8 and len(b.base) >= 8:
+        for contained, container in ((a.base, b.norm), (b.base, a.norm)):
             if contained in container and len(contained) >= 0.8 * len(container):
                 return True
-    t = MATCH_THRESHOLD if threshold is None else threshold
-    if t >= 1.0:
-        return False  # exact equality was already checked above
-    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
-    base_ratio = difflib.SequenceMatcher(None, ba, bb).ratio()
-    return ratio >= t or base_ratio >= t
+    return (difflib.SequenceMatcher(None, a.norm, b.norm).ratio() >= MATCH_THRESHOLD
+            or difflib.SequenceMatcher(None, a.base, b.base).ratio() >= MATCH_THRESHOLD)
 
 
-def diff_bundle(humble_titles: list[str], manning_titles: list[str],
-                threshold: float) -> tuple[list[str], list[str]]:
-    libs = [(normalize(lib), base_title(lib)) for lib in manning_titles]
-    exact = {n for n, _ in libs} | {b for _, b in libs}
-    owned, added = [], []
+def _match_level(a: _TitleKeys, b: _TitleKeys) -> str | None:
+    editions_differ = (a.edition is not None and b.edition is not None
+                       and a.edition != b.edition)
+    same_work = _same_work(a, b)
+    if same_work and not editions_differ:
+        return OWNED
+    if same_work or _fuzzy_match(a, b):
+        return NEW_EDITION if editions_differ else POSSIBLE
+    return None
+
+
+def match_level(a: str, b: str) -> str | None:
+    """How two titles match: OWNED, NEW_EDITION, POSSIBLE, or None."""
+    return _match_level(_title_keys(a), _title_keys(b))
+
+
+def strongest_level(levels) -> str | None:
+    """Strongest of the given match levels, ignoring None."""
+    return min((level for level in levels if level), key=MATCH_LEVELS.index,
+               default=None)
+
+
+def library_match_levels(humble_titles: list[str],
+                         library_titles: list[str]) -> dict[str, str]:
+    """Strongest match level of each bundle title against a library; titles
+    that match nothing are left out."""
+    libs = [_title_keys(lib) for lib in library_titles]
+    levels: dict[str, str] = {}
     for title in humble_titles:
-        na, ba = normalize(title), base_title(title)
-        if (na in exact or ba in exact
-                or any(_titles_match(na, nb, ba, bb, threshold) for nb, bb in libs)):
-            owned.append(title)
-        else:
-            added.append(title)
-    return owned, added
-
-
-def _match_levels(na: str, nb: str, ba: str, bb: str) -> tuple[bool, bool]:
-    """Return (fuzzy_match, strict_match) for already-normalized title parts."""
-    if na == nb or ba == bb:
-        return True, True
-    if len(ba) >= 8 and len(bb) >= 8:
-        for contained, container in ((ba, nb), (bb, na)):
-            if contained in container and len(contained) >= 0.8 * len(container):
-                return True, True
-    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
-    base_ratio = difflib.SequenceMatcher(None, ba, bb).ratio()
-    fuzzy = ratio >= MATCH_THRESHOLD or base_ratio >= MATCH_THRESHOLD
-    strict = ratio >= STRICT_THRESHOLD or base_ratio >= STRICT_THRESHOLD
-    return fuzzy, strict
-
-
-def diff_bundle_both_thresholds(humble_titles: list[str],
-                                library_titles: list[str]) -> tuple[list[str], list[str]]:
-    """Return (owned_by_fuzzy, owned_by_strict) in one normalized-library pass."""
-    libs = [(normalize(lib), base_title(lib)) for lib in library_titles]
-    exact = {n for n, _ in libs} | {b for _, b in libs}
-    owned_fuzzy: list[str] = []
-    owned_strict: list[str] = []
-    for title in humble_titles:
-        na, ba = normalize(title), base_title(title)
-        fuzzy = strict = na in exact or ba in exact
-        for nb, bb in libs:
-            if strict:
+        k = _title_keys(title)
+        found = set()
+        for lib in libs:
+            level = _match_level(k, lib)
+            found.add(level)
+            if level == OWNED:
                 break
-            fuzzy_hit, strict_hit = _match_levels(na, nb, ba, bb)
-            if strict_hit:
-                fuzzy = True
-                strict = True
-                break
-            if fuzzy_hit:
-                fuzzy = True
-        if fuzzy:
-            owned_fuzzy.append(title)
-        if strict:
-            owned_strict.append(title)
-    return owned_fuzzy, owned_strict
+        best = strongest_level(found)
+        if best:
+            levels[title] = best
+    return levels
 
 
 def read_library_file(path: Path) -> list[str]:
@@ -384,7 +445,7 @@ def scrape_humble_bundle(page, bundle_url: str):
     yield empty tiers/tier_map. publisher_map maps each title to its
     publisher name ('' when the publisher could not be detected).
     """
-    print(f"[1/3] Loading Humble bundle page: {bundle_url}")
+    print(f"Loading Humble bundle page: {bundle_url}")
     page.goto(bundle_url, wait_until="domcontentloaded")
     page.wait_for_timeout(5000)  # let JS-rendered bundle widgets appear
 
@@ -518,7 +579,7 @@ def scrape_tiers(page, base_titles: list[str]):
 
 def scrape_manning_library(page) -> list[str] | None:
     """Pull your product titles from the logged-in Manning dashboard."""
-    print("[2/3] Loading Manning account (log in if prompted)...")
+    print("Loading Manning account (log in if prompted)...")
     page.goto(MANNING_LOGIN_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(2000)  # let the SSO redirect settle
 
@@ -692,7 +753,7 @@ def scrape_packt_library(pw) -> list[str] | None:
     so the Cloudflare check passes; the session is saved in
     browser-profile-packt so later runs need no login.
     """
-    print("[3/3] Loading Packt subscription library (log in if prompted)...")
+    print("Loading Packt subscription library (log in if prompted)...")
     proc, browser = _launch_packt_browser(pw)
     try:
         ctx = browser.contexts[0] if browser.contexts else browser.new_context()
@@ -729,7 +790,17 @@ def scrape_packt_library(pw) -> list[str] | None:
             page.wait_for_selector(".product-card .product-title", timeout=15000)
         except Exception:
             pass
-        return _scrape_packt_owned_titles(page)
+        result = _fetch_packt_owned_titles_via_api(page)
+        if result is None:
+            print("    WARNING: falling back to scraping the owned page -- its "
+                  "pagination can skip items, so the list may be incomplete")
+            return _scrape_packt_owned_titles(page)
+        titles, complete = result
+        if complete:
+            return titles
+        # keep what the API returned and add whatever the page shows
+        print("    scraping the owned page as well to fill in missing titles")
+        return _merge_titles(titles, _scrape_packt_owned_titles(page) or [])
     finally:
         try:
             browser.close()
@@ -757,6 +828,100 @@ def _packt_page_titles(page) -> list[str]:
         ".product-card .product-title",
         "els => els.map(el => (el.innerText || '').trim()).filter(Boolean)")
     return titles
+
+
+_PACKT_API_FETCH_JS = """async (url) => {
+    try {
+        const r = await fetch(url, {headers: {Accept: 'application/json'}});
+        if (!r.ok) return {error: 'HTTP ' + r.status};
+        return await r.json();
+    } catch (e) {
+        return {error: String(e)};
+    }
+}"""
+
+PACKT_API_PAGE_SIZE = 100
+PACKT_API_MAX_ITEMS = 5000
+
+
+def _packt_api_titles(payload: dict) -> list[str]:
+    """Titles from one owned-API payload, preferring the display title."""
+    out: list[str] = []
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        product = item.get("simplifiedProduct") or {}
+        title = (product.get("title") or item.get("productName") or "").strip()
+        if title:
+            out.append(title)
+    return out
+
+
+def _fetch_packt_owned_titles_via_api(page) -> tuple[list[str], bool] | None:
+    """Fetch every owned title through the site's entitlement API (same
+    origin, so the session cookies apply), paging by offset until the API
+    returns an empty page or the item count it reports. Returns (titles,
+    complete), where complete is False when the API returned fewer items
+    than it reported, or None on failure so the caller can fall back to DOM
+    scraping."""
+    titles: list[str] = []
+    offset = 0
+    total: int | None = None
+    complete = False
+    while offset <= PACKT_API_MAX_ITEMS:
+        url = PACKT_OWNED_API.format(limit=PACKT_API_PAGE_SIZE, offset=offset)
+        try:
+            payload = page.evaluate(_PACKT_API_FETCH_JS, url)
+        except PlaywrightError as exc:  # e.g. the page navigated mid-request
+            print(f"    WARNING: owned-library API request failed ({exc})")
+            return None
+        if not isinstance(payload, dict) or payload.get("error"):
+            print(f"    WARNING: owned-library API request failed "
+                  f"({payload.get('error') if isinstance(payload, dict) else payload})")
+            return None
+        if total is None and isinstance(payload.get("count"), int):
+            total = payload["count"]
+        items = payload.get("data") or []
+        titles.extend(_packt_api_titles(payload))
+        # advance by what was returned: the server may cap the page size
+        # below the requested limit
+        offset += len(items)
+        if total is not None and offset >= total:
+            complete = True
+            break
+        if not items:
+            complete = total is None
+            break
+
+    if not titles:
+        return None
+
+    if not complete:
+        reported = total if total is not None else "more"
+        print(f"    WARNING: the API reported {reported} owned items but "
+              f"returned {offset} -- some titles may be missing")
+
+    seen, unique = set(), []
+    dupes = 0
+    for t in titles:
+        key = _library_key(t)
+        if key in seen:
+            dupes += 1
+        else:
+            seen.add(key)
+            unique.append(t)
+    if dupes:
+        print(f"    note: collapsed {dupes} duplicate entries the site returned")
+    print(f"    found {len(unique)} owned titles on Packt")
+    return unique, complete
+
+
+def _merge_titles(titles: list[str], extra: list[str]) -> list[str]:
+    """titles plus the entries of extra that are not already in it."""
+    seen = {_library_key(t) for t in titles}
+    added = [t for t in extra if _library_key(t) not in seen]
+    print(f"    the owned page added {len(added)} titles the API did not return")
+    return titles + added
 
 
 def _wait_for_next_page(page, before: list[str], timeout: float = 15) -> bool:
@@ -829,7 +994,7 @@ def _scrape_packt_owned_titles(page) -> list[str] | None:
 
     seen, unique = set(), []
     for t in titles:
-        key = normalize(t)
+        key = _library_key(t)
         if key not in seen:
             seen.add(key)
             unique.append(t)
@@ -853,7 +1018,8 @@ def check_ownership(humble_titles: list[str], publisher_map: dict[str, str],
       owned        -- list of (title, source), source in {"Manning", "Packt"}
       added        -- list of (title, checked), checked in {"Manning", "Packt", "?"}
       unverifiable -- list of (title, note)
-      possible     -- set of titles that fuzzy-matched but not strict
+      possible     -- {title: NEW_EDITION or POSSIBLE} for added titles that
+                      closely match a library title
     """
     manning_ok = manning_titles is not None
     packt_ok = packt_titles is not None
@@ -865,17 +1031,13 @@ def check_ownership(humble_titles: list[str], publisher_map: dict[str, str],
                    if packt_ok
                    and publisher_class(publisher_map.get(t, "")) in (PACKT, UNKNOWN)]
 
-    m_owned_f, m_owned_s = diff_bundle_both_thresholds(manning_check,
-                                                       manning_titles or [])
-    p_owned_f, p_owned_s = diff_bundle_both_thresholds(packt_check,
-                                                       packt_titles or [])
-    m_owned_f, p_owned_f = set(m_owned_f), set(p_owned_f)
-    m_owned_s, p_owned_s = set(m_owned_s), set(p_owned_s)
+    m_levels = library_match_levels(manning_check, manning_titles or [])
+    p_levels = library_match_levels(packt_check, packt_titles or [])
 
     owned: list[tuple[str, str]] = []
     added: list[tuple[str, str]] = []
     unverifiable: list[tuple[str, str]] = []
-    possible: set[str] = set()
+    possible: dict[str, str] = {}
 
     for t in humble_titles:
         raw = publisher_map.get(t, "")
@@ -895,17 +1057,18 @@ def check_ownership(humble_titles: list[str], publisher_map: dict[str, str],
             continue
         checks = []
         if can_manning:
-            checks.append(("Manning", t in m_owned_s, t in m_owned_f))
+            checks.append(("Manning", m_levels.get(t)))
         if can_packt:
-            checks.append(("Packt", t in p_owned_s, t in p_owned_f))
-        source = next((name for name, strict, _ in checks if strict), None)
+            checks.append(("Packt", p_levels.get(t)))
+        source = next((name for name, level in checks if level == OWNED), None)
         if source:
             owned.append((t, source))
         else:
             checked = "?" if cls == UNKNOWN else ("Manning" if can_manning else "Packt")
             added.append((t, checked))
-            if any(fuzzy for _, _, fuzzy in checks):
-                possible.add(t)
+            hint = strongest_level(level for _, level in checks)
+            if hint:
+                possible[t] = hint
     return owned, added, unverifiable, possible
 
 
@@ -926,15 +1089,44 @@ def _load_fallback(path: Path, site: str, url: str) -> list[str] | None:
     return titles
 
 
-def main() -> None:
-    prog = Path(sys.argv[0]).name
-    if len(sys.argv) < 2:
-        print(f"Usage: {prog} <bundle-url>")
-        print("Example:")
-        print(f"  {prog} https://www.humblebundle.com/books/<bundle-slug>")
-        sys.exit(1)
+def _dump_titles(path: Path, bundle_url: str, humble_titles: list[str],
+                 publisher_map: dict[str, str], manning_titles: list[str] | None,
+                 packt_titles: list[str] | None) -> None:
+    """Write the titles that were compared to a JSON file, as material for
+    title-matching regression tests."""
+    data = {
+        "bundle_url": bundle_url,
+        "bundle": [{"title": t, "publisher": publisher_map.get(t, "")}
+                   for t in humble_titles],
+        "manning_library": manning_titles,
+        "packt_library": packt_titles,
+    }
+    try:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+    except OSError as exc:
+        # runs after the scrape: never lose the ownership report over this
+        print(f"WARNING: could not write titles to {path} ({exc})")
+        return
+    print(f"Titles written to {path}")
 
-    bundle_url = sys.argv[1]
+
+# Output tags for added titles that closely match a library title.
+HINT_TAGS = {NEW_EDITION: " [POSSIBLE NEW EDITION]", POSSIBLE: " [POSSIBLE]"}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Check which titles of a Humble bundle you already own "
+                    "on Manning and/or Packt.",
+        epilog="Example: %(prog)s https://www.humblebundle.com/books/<bundle-slug>")
+    parser.add_argument("bundle_url", metavar="bundle-url")
+    parser.add_argument(
+        "--dump-titles", metavar="FILE", type=Path,
+        help="also write the bundle and library titles to FILE as JSON")
+    args = parser.parse_args()
+
+    bundle_url = args.bundle_url
     if not bundle_url.startswith(("http://", "https://")):
         print(f"'{bundle_url}' does not look like a URL "
               "(expected http:// or https://).")
@@ -1001,6 +1193,10 @@ def main() -> None:
         # No library data at all -- the fallback instructions were printed above
         sys.exit(1)
 
+    if args.dump_titles:
+        _dump_titles(args.dump_titles, bundle_url, humble_titles, publisher_map,
+                     manning_titles, packt_titles)
+
     # ------------------------- diff ----------------------------------------
     owned, added, unverifiable, possible = check_ownership(
         humble_titles, publisher_map, manning_titles, packt_titles)
@@ -1025,7 +1221,7 @@ def main() -> None:
         lib_parts.append(f"Your Packt library: {len(packt_titles)} titles")
     if lib_parts:
         print(" | ".join(lib_parts))
-    print(f"Thresholds: fuzzy {MATCH_THRESHOLD} / strict {STRICT_THRESHOLD}")
+    print(f"Possible-match threshold: {MATCH_THRESHOLD}")
     print("=" * 60)
 
     # Source tags are only shown when both libraries are in play; a
@@ -1045,12 +1241,10 @@ def main() -> None:
         print(f"  {label}:")
         for t in group:
             tag = f"  [{tag_by_title[t]}]" if show_tags else ""
-            poss = " [POSSIBLE]" if t in possible else ""
-            print(f"    [ ] {t}{tag}{poss}")
+            print(f"    [ ] {t}{tag}{HINT_TAGS.get(possible.get(t, ''), '')}")
     for t in ungrouped:
         tag = f"  [{tag_by_title[t]}]" if show_tags else ""
-        poss = " [POSSIBLE]" if t in possible else ""
-        print(f"  [ ] {t}{tag}{poss}")
+        print(f"  [ ] {t}{tag}{HINT_TAGS.get(possible.get(t, ''), '')}")
 
     if unverifiable:
         print(f"\nUNVERIFIED ({len(unverifiable)}):")
@@ -1058,9 +1252,13 @@ def main() -> None:
             print(f"  [ ] {t}  [{note}]")
 
     print()
-    if possible:
-        print(f"Tip: [POSSIBLE] = matched the fuzzy threshold ({MATCH_THRESHOLD}) "
-              f"but not {STRICT_THRESHOLD}; you may already own it.")
+    hints = set(possible.values())
+    if POSSIBLE in hints:
+        print("Tip: [POSSIBLE] = a title in your library is similar but not "
+              "identical; you may already own it.")
+    if NEW_EDITION in hints:
+        print("Tip: [POSSIBLE NEW EDITION] = you seem to own another edition "
+              "of this book.")
 
 
 if __name__ == "__main__":
